@@ -32,6 +32,7 @@ from hummingbot.core.event.events import (
 )
 from hummingbot.multi_coin_grid_controllers.multi_coin_grid_controller import MultiCoinGridController
 from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
+from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig, GridLevelStates
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import TrailingStop, TripleBarrierConfig
@@ -872,6 +873,88 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
         await self.tick()
         self.assertEqual(self.ex.sell_count, 1, "duplicate terminal events must not create a second close")
         self.assertIs(self.executor._close_order, replacement)
+
+    async def test_profit_lock_waits_for_cancel_confirmation_before_close_order(self):
+        for oid in ("BUY-1", "BUY-2", "BUY-3"):
+            self.fill(oid, Decimal("6.84"))
+        for _ in range(3):
+            await self.tick()
+            self.confirm_sells()
+        self.executor.update_grid_levels()
+        self.executor.update_metrics()
+        baseline_sell_count = self.ex.sell_count
+
+        active_orders = [
+            self.executor.grid_levels[index].active_open_order
+            for index in range(4)
+            if self.executor.grid_levels[index].active_open_order is not None
+        ] + [
+            self.executor.grid_levels[index].active_close_order
+            for index in range(4)
+            if self.executor.grid_levels[index].active_close_order is not None
+        ]
+
+        def acknowledge_cancel(connector_name, trading_pair, order_id):
+            for tracked in active_orders:
+                if tracked and tracked.order_id == order_id and tracked.order:
+                    tracked.order.current_state = OrderState.PENDING_CANCEL
+            return None
+
+        self.strategy.cancel.side_effect = acknowledge_cancel
+
+        executor_info = MagicMock()
+        executor_info.id = self.executor.config.id
+        executor_info.is_active = True
+        executor_info.custom_info = {
+            "position_size_quote": str(self.executor.position_size_quote),
+            "position_pnl_quote": str(self.executor.position_pnl_quote),
+            "break_even_price": str(self.executor.position_break_even_price),
+            "price_reliable": True,
+        }
+        controller = object.__new__(MultiCoinGridController)
+        controller.config = SimpleNamespace(
+            id="spot_grid_bitget",
+            controller_name="spot_grid_bitget",
+            stop_loss_pct=Decimal("0.02"),
+            max_hold_time_seconds=21600,
+            profit_lock_grace_period_sec=0,
+        )
+        controller.market_data_provider = SimpleNamespace(time=lambda: self.clock[0])
+        controller.active_coins = {PAIR: self.executor.config.id}
+        controller.executors_info = [executor_info]
+        controller._executor_creation_timestamps = {
+            self.executor.config.id: self.clock[0] - 3600
+        }
+        controller._stale_executor_counts = {}
+        controller.professional_risk_manager = MagicMock()
+        controller.professional_risk_manager.position_high_water_marks = {}
+        controller.professional_risk_manager.should_exit_position.return_value = (
+            "PROFIT_LOCK", "Peak 1.17% -> Current 0.26%"
+        )
+        controller.trend_calculator = MagicMock()
+        controller.trend_calculator.get_trend.return_value = SimpleNamespace(
+            current_price=Decimal("3.23"),
+            atr_value=Decimal("0.01"),
+            atr_pct=0.31,
+        )
+        controller.event_logger = None
+
+        actions = controller._check_professional_exit_signals()
+        self.assertEqual(len(actions), 1)
+        orchestrator = object.__new__(ExecutorOrchestrator)
+        orchestrator.active_executors = {"spot_grid_bitget": [self.executor]}
+        orchestrator.logger = MagicMock(return_value=MagicMock())
+
+        self.assertEqual(self.executor._unwind_phase, "NONE")
+        with patch.object(GridExecutor, "_close_price_unreliable", return_value=False), \
+                patch.object(GridExecutor, "_fee_aware_close_allowed", return_value=True):
+            orchestrator.stop_executor(actions[0])
+
+        self.assertEqual(
+            self.ex.sell_count,
+            baseline_sell_count,
+            "PROFIT_LOCK must not place a replacement SELL while old orders await cancel",
+        )
 
     # ------------------------------------------- partial TP P&L, exits and residuals
     def _snapshot(self, price):
