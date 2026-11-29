@@ -1477,35 +1477,31 @@ class GridExecutor(ExecutorBase):
         By also cancelling grid close (sell) orders here we free ALL base tokens
         so the unwind sell covers the full position.
         """
-        # Cancel open BUY orders (grid entry orders)
-        open_order_levels = self.levels_by_state.get(GridLevelStates.OPEN_ORDER_PLACED, [])
+        self.cancel_open_orders()
 
-        for level in open_order_levels:
-            if level.active_open_order and level.active_open_order.order_id:
-                self.logger().debug(
-                    f"Story B1: Cancelling open order {level.active_open_order.order_id} "
-                    f"at price {level.price}"
-                )
-                self._strategy.cancel(
-                    connector_name=self.config.connector_name,
-                    trading_pair=self.config.trading_pair,
-                    order_id=level.active_open_order.order_id
-                )
-
-        # Cancel grid SELL/close orders to free locked base tokens
-        close_order_levels = self.levels_by_state.get(GridLevelStates.CLOSE_ORDER_PLACED, [])
-
-        for level in close_order_levels:
-            if level.active_close_order and level.active_close_order.order_id:
-                self.logger().debug(
-                    f"Story B1: Cancelling grid close order {level.active_close_order.order_id} "
-                    f"to free base tokens for unwind"
-                )
-                self._strategy.cancel(
-                    connector_name=self.config.connector_name,
-                    trading_pair=self.config.trading_pair,
-                    order_id=level.active_close_order.order_id
-                )
+    def _grid_orders_terminal(self) -> bool:
+        """True only after every active grid BUY/TP has terminal connector state."""
+        states = (
+            GridLevelStates.OPEN_ORDER_PLACED,
+            GridLevelStates.CLOSE_ORDER_PLACED,
+        )
+        for state in states:
+            for level in self.levels_by_state.get(state, []):
+                tracked = level.active_open_order if state == GridLevelStates.OPEN_ORDER_PLACED \
+                    else level.active_close_order
+                if tracked is None:
+                    continue
+                order = tracked.order
+                if order is None:
+                    return False
+                if order.is_filled:
+                    continue
+                if order.is_cancelled and tracked.order_id in self._canceled_orders:
+                    continue
+                if order.is_failure and tracked.order_id in self._failed_orders:
+                    continue
+                return False
+        return True
 
     def _place_graceful_close_orders(self, inventory: Decimal) -> None:
         """
@@ -2164,6 +2160,12 @@ class GridExecutor(ExecutorBase):
                         )
                         return
                     self.update_position_metrics()
+                    if not self._grid_orders_terminal():
+                        self.logger().debug(
+                            f"⏳ Cancel terminal-state wait: {self.config.trading_pair} "
+                            "| grid BUY/TP orders still OPEN or PENDING_CANCEL"
+                        )
+                        return
                     remaining = self.position_size_base
                     if remaining > Decimal("0"):
                         # FIX: If we had insufficient-funds failures, cap to available
@@ -2334,129 +2336,12 @@ class GridExecutor(ExecutorBase):
             self.start_forced_close(mapped_close_type)
             return
 
-        self.cancel_open_orders()
-        self._status = RunnableStatus.SHUTTING_DOWN
-        if keep_position:
-            self.close_type = CloseType.POSITION_HOLD
-        else:
-            self.close_type = mapped_close_type
-
-        # If keep_position=False, close any open position immediately
         if not keep_position:
-            # 🔧 FIX: Force process pending fills BEFORE calculating position
-            # This prevents partial sells when recent fills aren't processed yet
-            try:
-                # Process any pending order updates/fills
-                connector = self.connectors[self.config.connector_name]
-                if hasattr(connector, '_process_trade_fills'):
-                    connector._process_trade_fills()
+            self.start_forced_close(mapped_close_type)
+            return
 
-                # Also update in-flight orders to ensure all fills are tracked
-                if hasattr(connector, '_update_inflight_orders'):
-                    connector._update_inflight_orders()
-
-                self.logger().debug(f"🔄 Processed pending fills before stop for {self.config.trading_pair}")
-            except Exception as e:
-                self.logger().warning(f"⚠️  Could not process pending fills: {e}")
-
-            # Update metrics to get current position size and price
-            self.update_position_metrics()
-
-            # 🔧 FIX: Log exchange balance for diagnostics but do NOT override
-            # position_size_base.  The executor must only sell what it TRACKED
-            # buying via its own grid levels.  Overriding from exchange balance
-            # caused phantom PnL (selling coins bought by a prior session).
-            try:
-                connector = self.connectors[self.config.connector_name]
-                trading_pair_parts = self.config.trading_pair.split("-")
-                if len(trading_pair_parts) >= 1:
-                    base_asset = trading_pair_parts[0]
-                    actual_balance = connector.get_available_balance(base_asset)
-
-                    if actual_balance > self.position_size_base:
-                        self.logger().warning(
-                            f"⚠️  Position mismatch (INFO ONLY): "
-                            f"Tracked: {self.position_size_base} {base_asset}, "
-                            f"Actual: {actual_balance} {base_asset}. "
-                            f"NOT overriding — executor sells only what it bought."
-                        )
-            except Exception as e:
-                self.logger().warning(f"⚠️  Could not verify position with exchange balance: {e}")
-
-            # Also update full metrics to ensure mid_price and current_close_quote are set
-            try:
-                self.update_metrics()
-            except Exception as e:
-                self.logger().warning(f"⚠️  Could not update full metrics: {e}")
-
-            # If there's an open position, place a market order to close it
-            if self.position_size_base >= self.trading_rules.min_order_size:
-                # BUG FIX: Validate trading_pair format before splitting for logging
-                trading_pair_parts_close = self.config.trading_pair.split("-")
-                base_asset_close = trading_pair_parts_close[0] if len(trading_pair_parts_close) > 0 else "N/A"
-                self.logger().info(
-                    f"Executor {self.config.id[:8]}... closing position: "
-                    f"{self.position_size_base} {base_asset_close} "
-                    f"(value: €{self.position_size_quote:.2f})"
-                )
-                # CRITICAL FIX: For market orders, we need a valid price (even though it's ignored for market orders)
-                # Kraken connector validates the price parameter even for market orders
-                # Use current_close_quote (best ask for sell orders) if available, otherwise mid_price
-                close_price = None
-
-                # Try to get price from updated metrics
-                if hasattr(self, 'current_close_quote') and self.current_close_quote and not self.current_close_quote.is_nan():
-                    close_price = self.current_close_quote
-                elif hasattr(self, 'mid_price') and self.mid_price and not self.mid_price.is_nan():
-                    close_price = self.mid_price
-
-                # If price is still invalid, try to get it directly from connector
-                # BUG FIX: Check None explicitly before calling is_nan() to avoid AttributeError
-                if close_price is None or (hasattr(close_price, 'is_nan') and close_price.is_nan()) or close_price == Decimal("0"):
-                    try:
-                        from hummingbot.core.data_type.common import PriceType
-
-                        # For sell orders (closing BUY position), use BestAsk
-                        close_price = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.BestAsk)
-                        # BUG FIX: Check None before calling is_nan() to avoid AttributeError
-                        if close_price is None or (hasattr(close_price, 'is_nan') and close_price.is_nan()) or close_price == Decimal("0"):
-                            # Fallback: use mid price
-                            close_price = self.get_price(self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)
-                    except Exception as e:
-                        self.logger().warning(f"⚠️  Could not get price for close order: {e}")
-                        close_price = Decimal("0")
-
-                # Validate price: must not be None, NaN, zero, or unreasonably small (less than 0.0001)
-                # This ensures we don't proceed with invalid placeholder values
-                # Threshold of 0.0001 is low enough for very cheap coins but catches invalid placeholders
-                # Explicitly check for None first to avoid AttributeError on is_nan() call
-                if close_price is not None and not close_price.is_nan() and close_price >= Decimal("0.0001"):
-                    self.logger().info(f"💰 Using price €{close_price:.6f} for market close order")
-                    self.place_close_order_and_cancel_open_orders(close_type=self.close_type, price=close_price)
-                else:
-                    # CRITICAL FIX: Since keep_position=False, we MUST close the position even if price retrieval failed
-                    # Use last-resort fallback price from grid configuration (midpoint of grid range)
-                    # This ensures positions are always liquidated when keep_position=False
-                    # Use midpoint of grid range as last-resort fallback for market orders
-                    # Market orders will execute at best available price anyway, so this is just for validation
-                    try:
-                        fallback_price = self._validated_midpoint_price("early_stop close order fallback")
-                        self.logger().warning(
-                            f"⚠️  Using fallback price from grid config (€{fallback_price:.6f}) for market close order. "
-                            f"Price retrieval failed but position must be closed (keep_position=False)."
-                        )
-                        self.place_close_order_and_cancel_open_orders(close_type=self.close_type, price=fallback_price)
-                    except ValueError:
-                        # BUG FIX: Validate trading_pair format before splitting for logging
-                        trading_pair_parts_err = self.config.trading_pair.split("-")
-                        base_asset_err = trading_pair_parts_err[0] if len(trading_pair_parts_err) > 0 else "N/A"
-                        self.logger().error(
-                            f"❌ CRITICAL: Cannot place close order - invalid fallback price configuration. "
-                            f"Position {self.position_size_base} {base_asset_err} "
-                            f"may need to be closed manually!"
-                        )
-            else:
-                self.logger().debug(f"Executor {self.config.id[:8]}... no open position to close")
+        self._status = RunnableStatus.SHUTTING_DOWN
+        self.close_type = CloseType.POSITION_HOLD
 
     def update_grid_levels(self):
         self.levels_by_state = {state: [] for state in GridLevelStates}

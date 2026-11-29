@@ -37,7 +37,7 @@ from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecut
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import TrailingStop, TripleBarrierConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
+from hummingbot.strategy_v2.models.executors import CloseType, EarlyStopReason, TrackedOrder
 
 PAIR = "NEAR-USDT"
 CONNECTOR = "binance"
@@ -883,6 +883,8 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
         self.executor.update_grid_levels()
         self.executor.update_metrics()
         baseline_sell_count = self.ex.sell_count
+        self.connector.quantize_order_amount.side_effect = lambda pair, amount: amount
+        self.connector.quantize_order_price.side_effect = lambda pair, price: price
 
         active_orders = [
             self.executor.grid_levels[index].active_open_order
@@ -955,6 +957,39 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
             baseline_sell_count,
             "PROFIT_LOCK must not place a replacement SELL while old orders await cancel",
         )
+        self.assertEqual(self.executor._early_stop_reason, EarlyStopReason.PROFIT_LOCK)
+        self.assertEqual(self.executor._unwind_phase, "GRACEFUL")
+
+        self.fill("SELL-1", Decimal("3.00"))
+        for _ in range(2):
+            await self.tick()
+        self.assertEqual(self.ex.sell_count, baseline_sell_count)
+
+        for oid in ("BUY-4", "SELL-1", "SELL-3"):
+            self.confirm_cancel(oid)
+        self.ex.confirmed["SELL-2"].current_state = OrderState.CANCELED
+        await self.tick()
+        self.assertEqual(
+            self.ex.sell_count,
+            baseline_sell_count,
+            "terminal tracker state without its cancel event is not processed yet",
+        )
+        self.confirm_cancel("SELL-2")
+        with patch.object(GridExecutor, "_fee_aware_close_allowed", return_value=True):
+            await self.tick()
+
+        replacement = self.executor._close_order
+        self.assertIsNotNone(replacement)
+        self.assertEqual(self.ex.pending[replacement.order_id].amount, Decimal("17.52"))
+        self.assertEqual(self.ex.sell_count, baseline_sell_count + 1)
+
+        self.executor.process_order_canceled_event(
+            None, None, OrderCancelledEvent(self.clock[0], "SELL-1")
+        )
+        await self.tick()
+        self.assertEqual(self.ex.sell_count, baseline_sell_count + 1)
+        self.assertIs(self.executor._close_order, replacement)
+        self.assertEqual(self.executor._early_stop_reason, EarlyStopReason.PROFIT_LOCK)
 
     # ------------------------------------------- partial TP P&L, exits and residuals
     def _snapshot(self, price):

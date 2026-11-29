@@ -123,17 +123,16 @@ class TestEarlyStopUnwindRace(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest
         # a real grid with confirmed BUY fills would report.
         self.executor.update_position_metrics = MagicMock()
 
-    def test_no_active_unwind_early_stop_places_order_directly(self):
-        """Baseline: with no unwind active, early_stop() behaves as before."""
+    def test_no_active_unwind_early_stop_starts_two_phase_close(self):
+        """A new early stop waits for cancel confirmation before placing SELL."""
         self.assertEqual(self.executor._unwind_phase, "NONE")
 
         self.executor.early_stop(keep_position=False, reason=EarlyStopReason.EMERGENCY_EXIT)
 
         self.assertEqual(self.executor.close_type, CloseType.STOP_LOSS)
-        self.assertTrue(
-            self.executor._strategy.sell.called,
-            "early_stop() should place its own close order when no unwind is active"
-        )
+        self.assertEqual(self.executor._unwind_phase, "GRACEFUL")
+        self.assertEqual(self.executor.status, RunnableStatus.CLOSING)
+        self.assertFalse(self.executor._strategy.sell.called)
 
     def test_early_stop_defers_when_unwind_already_active(self):
         """Core fix: early_stop() must NOT place a competing close order while
