@@ -991,6 +991,89 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
         self.assertIs(self.executor._close_order, replacement)
         self.assertEqual(self.executor._early_stop_reason, EarlyStopReason.PROFIT_LOCK)
 
+    async def test_aggressive_timeout_waits_for_terminal_cancel_and_recomputes_remaining(self):
+        for oid in ("BUY-1", "BUY-2", "BUY-3"):
+            self.fill(oid, Decimal("6.84"))
+        for _ in range(3):
+            await self.tick()
+            self.confirm_sells()
+        self.executor.config.custom_info = {
+            **(self.executor.config.custom_info or {}),
+            "close_grace_sec": 1,
+        }
+        self.connector.quantize_order_amount.side_effect = lambda pair, amount: amount
+        self.connector.quantize_order_price.side_effect = lambda pair, price: price
+        baseline_sell_count = self.ex.sell_count
+
+        active_orders = [
+            self.executor.grid_levels[index].active_open_order
+            for index in range(4)
+            if self.executor.grid_levels[index].active_open_order is not None
+        ] + [
+            self.executor.grid_levels[index].active_close_order
+            for index in range(4)
+            if self.executor.grid_levels[index].active_close_order is not None
+        ]
+
+        def acknowledge_cancel(connector_name, trading_pair, order_id):
+            for tracked in active_orders:
+                if tracked and tracked.order_id == order_id and tracked.order:
+                    tracked.order.current_state = OrderState.PENDING_CANCEL
+            return None
+
+        self.strategy.cancel.side_effect = acknowledge_cancel
+        self.executor._early_stop_reason = EarlyStopReason.PROFIT_LOCK
+        self.executor.start_forced_close(CloseType.EARLY_STOP)
+        unwind_started_ts = self.executor._unwind_started_ts
+        cancel_count = self.strategy.cancel.call_count
+        self.clock[0] += 2
+
+        for _ in range(3):
+            with patch.object(
+                self.executor,
+                "_place_aggressive_close_orders",
+                wraps=self.executor._place_aggressive_close_orders,
+            ) as aggressive:
+                await self.tick()
+            aggressive.assert_not_called()
+            self.assertEqual(self.ex.sell_count, baseline_sell_count)
+            self.assertEqual(self.executor._unwind_started_ts, unwind_started_ts)
+            self.assertEqual(self.strategy.cancel.call_count, cancel_count)
+
+        self.executor._unwind_phase = "AGGRESSIVE"
+        self.executor._closing_in_progress = False
+        await self.executor._place_aggressive_close_orders(Decimal("20.52"))
+        self.assertEqual(
+            self.ex.sell_count,
+            baseline_sell_count,
+            "direct aggressive placement must obey the terminal-order gate",
+        )
+
+        self.fill("BUY-4", Decimal("2.00"))
+        self.ex.confirmed["BUY-4"].current_state = OrderState.PENDING_CANCEL
+        self.fill("SELL-1", Decimal("3.00"))
+        self.ex.confirmed["SELL-1"].current_state = OrderState.PENDING_CANCEL
+
+        for oid in ("BUY-4", "SELL-1", "SELL-2", "SELL-3"):
+            self.confirm_cancel(oid)
+        with patch.object(GridExecutor, "_fee_aware_close_allowed", return_value=True):
+            await self.tick()
+
+        self.assertEqual(self.ex.sell_count, baseline_sell_count + 1)
+        replacement = self.executor._close_order
+        self.assertIsNotNone(replacement)
+        replacement_order = self.ex.sells()[replacement.order_id]
+        self.assertEqual(replacement_order.amount, Decimal("19.52"))
+        self.confirm_sells()
+        self.assertEqual(self.executor._early_stop_reason, EarlyStopReason.PROFIT_LOCK)
+
+        self.executor.process_order_canceled_event(
+            None, None, OrderCancelledEvent(self.clock[0], "SELL-1")
+        )
+        self.connector.in_flight_orders = {}
+        await self.tick()
+        self.assertEqual(self.ex.sell_count, baseline_sell_count + 1)
+
     # ------------------------------------------- partial TP P&L, exits and residuals
     def _snapshot(self, price):
         self.executor.mid_price = price

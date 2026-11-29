@@ -1387,14 +1387,16 @@ class GridExecutor(ExecutorBase):
         from hummingbot.strategy_v2.models.executors import get_close_type_priority
 
         # Skip if already fully closed
-        if self._status == RunnableStatus.TERMINATED:
+        if getattr(self, "_status", None) == RunnableStatus.TERMINATED:
             self.logger().debug(
                 f"Story B1: Ignoring start_forced_close({close_reason}) - executor already terminated"
             )
             return
 
         # Idempotency: Check if already unwinding with higher priority reason
-        if self._unwind_phase != "NONE" and self._unwind_close_reason is not None:
+        if getattr(self, "_unwind_phase", "NONE") != "NONE" and getattr(
+            self, "_unwind_close_reason", None
+        ) is not None:
             current_priority = get_close_type_priority(self._unwind_close_reason)
             new_priority = get_close_type_priority(close_reason)
 
@@ -1411,9 +1413,12 @@ class GridExecutor(ExecutorBase):
                 )
 
         # Initialize unwind state
-        if self._unwind_phase == "NONE":
-            self._unwind_started_ts = self._strategy.current_timestamp
+        if getattr(self, "_unwind_phase", "NONE") == "NONE":
+            self._unwind_started_ts = float(
+                getattr(getattr(self, "_strategy", None), "current_timestamp", 0.0)
+            )
             self._unwind_attempts = 0
+            self._unwind_phase = "NONE"
 
         self._unwind_close_reason = close_reason
         self.close_type = close_reason
@@ -1437,6 +1442,7 @@ class GridExecutor(ExecutorBase):
         # Reset insufficient-funds counter — previous retries were from the
         # cancel-settle race, not genuine balance problems.
         self._insufficient_funds_retries = 0
+        self._cancel_settle_delay = float(getattr(self, "_cancel_settle_delay", 10.0))
 
         # 🔧 FIX: Always try to close inventory if any exists
         # Let the exchange reject if it's too small - don't skip preemptively
@@ -1452,7 +1458,8 @@ class GridExecutor(ExecutorBase):
         # The GRACEFUL_RETRY block in control_task will place the sell after
         # _cancel_settle_delay seconds have elapsed.
         self._graceful_sell_earliest_ts = (
-            self._strategy.current_timestamp + self._cancel_settle_delay
+            float(getattr(getattr(self, "_strategy", None), "current_timestamp", 0.0))
+            + self._cancel_settle_delay
         )
         self.logger().info(
             f"⏳ Cancel-settle delay: deferring graceful sell by "
@@ -1460,7 +1467,7 @@ class GridExecutor(ExecutorBase):
         )
 
         # Step 4: Transition to CLOSING status
-        if self._status != RunnableStatus.CLOSING:
+        if getattr(self, "_status", None) != RunnableStatus.CLOSING:
             self._status = RunnableStatus.CLOSING
 
         self._unwind_attempts += 1
@@ -1486,7 +1493,7 @@ class GridExecutor(ExecutorBase):
             GridLevelStates.CLOSE_ORDER_PLACED,
         )
         for state in states:
-            for level in self.levels_by_state.get(state, []):
+            for level in getattr(self, "levels_by_state", {}).get(state, []):
                 tracked = level.active_open_order if state == GridLevelStates.OPEN_ORDER_PLACED \
                     else level.active_close_order
                 if tracked is None:
@@ -1496,9 +1503,9 @@ class GridExecutor(ExecutorBase):
                     return False
                 if order.is_filled:
                     continue
-                if order.is_cancelled and tracked.order_id in self._canceled_orders:
+                if order.is_cancelled and tracked.order_id in getattr(self, "_canceled_orders", {}):
                     continue
-                if order.is_failure and tracked.order_id in self._failed_orders:
+                if order.is_failure and tracked.order_id in getattr(self, "_failed_orders", {}):
                     continue
                 return False
         return True
@@ -1629,6 +1636,12 @@ class GridExecutor(ExecutorBase):
         time_in_graceful = now - self._unwind_started_ts
 
         if time_in_graceful >= close_grace_sec:
+            if not self._grid_orders_terminal():
+                self.logger().debug(
+                    f"⏳ Aggressive transition wait: {self.config.trading_pair} "
+                    "| grid BUY/TP orders still OPEN or PENDING_CANCEL"
+                )
+                return
             # Check if we still have inventory
             self.update_position_metrics()
             remaining_inventory = self.position_size_base
@@ -1704,6 +1717,13 @@ class GridExecutor(ExecutorBase):
         the balance to unlock (up to ~5 s) before placing the market order.
         """
         if inventory <= Decimal("0"):
+            return
+        if not self._grid_orders_terminal():
+            self.logger().debug(
+                f"⏳ Aggressive close wait: {self.config.trading_pair} "
+                "| grid BUY/TP orders still OPEN or PENDING_CANCEL"
+            )
+            self._closing_in_progress = False
             return
 
         now = float(self._strategy.current_timestamp)
@@ -2204,6 +2224,12 @@ class GridExecutor(ExecutorBase):
                         and not self._closing_in_progress
                         and not self._close_order_id):
                     self.update_position_metrics()
+                    if not self._grid_orders_terminal():
+                        self.logger().debug(
+                            f"⏳ Aggressive retry wait: {self.config.trading_pair} "
+                            "| grid BUY/TP orders still OPEN or PENDING_CANCEL"
+                        )
+                        return
                     remaining = self.position_size_base
                     if (remaining > Decimal("0")
                             and self._strategy.current_timestamp < getattr(self, "_aggressive_close_next_ts", 0.0)):
@@ -4555,17 +4581,25 @@ class GridExecutor(ExecutorBase):
 
         :return: None
         """
+        levels_by_state = getattr(self, "levels_by_state", {})
         open_order_placed = [level.active_open_order for level in
-                             self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED]]
+                             levels_by_state.get(GridLevelStates.OPEN_ORDER_PLACED, [])]
         close_order_placed = [level.active_close_order for level in
-                              self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]]
+                              levels_by_state.get(GridLevelStates.CLOSE_ORDER_PLACED, [])]
         orders = open_order_placed + close_order_placed
-        if self._close_order and self._close_order.order_id not in {
+        if getattr(self, "_close_order", None) and self._close_order.order_id not in {
             order.order_id for order in orders if order
         }:
             orders.append(self._close_order)
 
-        current_time = float(self._strategy.current_timestamp)
+        current_time = float(getattr(getattr(self, "_strategy", None), "current_timestamp", 0.0))
+        cancel_retry_count = self._cancel_retry_counts()
+        cancel_request_times = getattr(self, "_cancel_request_times", None)
+        if cancel_request_times is None:
+            cancel_request_times = {}
+            self._cancel_request_times = cancel_request_times
+        cancel_max_retries = int(getattr(self, "_cancel_max_retries", 5))
+        cancel_min_interval = float(getattr(self, "_cancel_min_interval", 10.0))
 
         for order in orders:
             if not order:
@@ -4583,7 +4617,7 @@ class GridExecutor(ExecutorBase):
             if (
                 accelerate_pending_cancel
                 and order.order is not None
-                and order.order.is_pending_cancel_confirmation
+                and order.order.is_pending_cancel_confirmation is True
             ):
                 self.logger().debug(
                     f"Executor ID: {self.config.id} - Cancel confirmation pending for {order_id}; "
@@ -4592,8 +4626,8 @@ class GridExecutor(ExecutorBase):
                 continue
 
             # Check if we've exceeded max retries for this order
-            retry_count = self._cancel_retry_count.get(order_id, 0)
-            if retry_count >= self._cancel_max_retries:
+            retry_count = cancel_retry_count.get(order_id, 0)
+            if retry_count >= cancel_max_retries:
                 self.logger().warning(
                     f"⚠️  Executor ID: {self.config.id} - Giving up on canceling order {order_id} "
                     f"after {retry_count} attempts (may already be filled or cancelled)"
@@ -4602,13 +4636,14 @@ class GridExecutor(ExecutorBase):
                 continue
 
             # Check if enough time has passed since last cancel request (backoff)
-            last_cancel_time = self._cancel_request_times.get(order_id, 0)
+            has_prior_request = order_id in cancel_request_times
+            last_cancel_time = cancel_request_times.get(order_id, 0.0)
             time_since_last = current_time - last_cancel_time
 
             # Exponential backoff: 10s, 20s, 30s, 40s, 50s
-            backoff_time = self._cancel_min_interval * (retry_count + 1)
+            backoff_time = cancel_min_interval * (retry_count + 1)
 
-            if time_since_last < backoff_time:
+            if has_prior_request and time_since_last < backoff_time:
                 # Too soon to retry - skip this order
                 remaining = backoff_time - time_since_last
                 if retry_count > 0:  # Only log for retries, not first attempt
@@ -4626,8 +4661,8 @@ class GridExecutor(ExecutorBase):
             )
 
             # Update tracking
-            self._cancel_request_times[order_id] = current_time
-            self._cancel_retry_count[order_id] = retry_count + 1
+            cancel_request_times[order_id] = current_time
+            cancel_retry_count[order_id] = retry_count + 1
 
             if retry_count == 0:
                 self.logger().debug(f"Executor ID: {self.config.id} - Canceling open order {order_id}")
@@ -4636,6 +4671,13 @@ class GridExecutor(ExecutorBase):
                     f"Executor ID: {self.config.id} - Retry {retry_count + 1}/{self._cancel_max_retries} "
                     f"canceling order {order_id} (backoff: {backoff_time:.0f}s)"
                 )
+
+    def _cancel_retry_counts(self) -> dict:
+        counts = getattr(self, "_cancel_retry_count", None)
+        if counts is None:
+            counts = {}
+            self._cancel_retry_count = counts
+        return counts
 
     def _cancel_exhausted_orders(self) -> set:
         exhausted = getattr(self, "_cancel_exhausted_order_ids", None)
