@@ -1,455 +1,128 @@
-# Analysis Context — Trading Bot Workspace
+# Analysecontext — bestaande tools eerst
 
-This document provides AI assistants with all paths, locations, and commands needed to analyze the multi-coin grid trading bots.
+Gecontroleerd op 2026-11-30 tegen broncode `0d36efa9ee53c1303b48d004668a650ba198843c`. Paden zijn vanaf de repositoryroot. Dit is een wegwijzer, geen bewijs van de huidige runtime of database-inhoud. Volg [AGENTS.md](../AGENTS.md) en [copilot-instructions.md](copilot-instructions.md).
 
-> **CRITICAL**: NEVER kill, stop, or restart running bot processes. Only the operator may do this manually.
+## 1. Scope en goedkoopste route
 
----
+Leg eerst bot/controller, live/paper, quotevaluta, run of periode, tijdzone en vaste cutoff vast. Benoem of je op starttijd, sluitingstijd of filltijd selecteert. Hergebruik een bestaand dossier/rapport als bron, scope en actualiteit kloppen.
 
-## Bot Overview
+| Vraag | Startpunt | Alleen verdiepen wanneer nodig |
+|---|---|---|
+| Eén trade, P&L-verschil of exit | Beschikbaar executor-/tradedossier | Gekoppelde order-ID's, fills en gerichte eventtijdlijn |
+| Waarom geen trades / feedprobleem | Runstatus en decision-/healthtelemetrie | Selectief logvenster en de betreffende bronfunctie |
+| Resultaat van een cohort | `tools/evidence/cli.py` of beschikbare ARBI Analytics-samenvatting | Alleen dossiers die verschillen of kwaliteitsproblemen verklaren |
+| Herstel na BUY | `PostFillRiskSnapshot` + gekoppelde fills | Bestaand herstelscript uitsluitend binnen zijn ondersteunde scope |
+| Fill-risk / kooptellingen | `FillRiskSnapshot`, eventueel `tools/analyze_fill_risk.py` | Bewaak selectie- en accountingbeperkingen hieronder |
+| Momentum paper | `multi_coin_grid_pro/tools/momentum_paper_analyzer.py` | Alleen MOMENTUM_PAPER-events; geen spot-gridresultaten vermengen |
 
-| Bot | Connector | Quote | Script | Config | Database |
-|-----|-----------|-------|--------|--------|----------|
-| Kraken EUR | `kraken` | EUR | `scripts/multi_coin_grid_v2.py` | `multi_coin_grid_pro/config/spot_grid_kraken_eur.yaml` | `data/multi_coin_grid_v2.sqlite` |
-| Kraken USD | `kraken` | USD | `scripts/multi_coin_grid_v2_usd.py` | `multi_coin_grid_pro/config/spot_grid_kraken_usd.yaml` | `data/multi_coin_grid_v2_usd.sqlite` |
-| Bitget Spot | `bitget` | USDT | `scripts/spot_grid_bitget.py` | `multi_coin_grid_pro/spot_bitget/config/spot_grid_bitget.yaml` | `data/spot_grid_bitget.sqlite` |
-| OKX Spot | `okx` | USD | `scripts/spot_grid_okx.py` | `multi_coin_grid_pro/spot_okx/config/spot_grid_okx.yaml` | `data/spot_grid_okx.sqlite` |
-| Bitget Futures | `bitget` | USDT | — | `multi_coin_grid_pro/spot_bitget/config/futures_grid_bitget.yaml` | `data/futures_grid_bitget.sqlite` |
+Zoek met `rg` eerst naar naam/symbool; gebruik `grep`/`zgrep` als rg ontbreekt. Geen installatie nodig voor een simpele zoekactie. Lees kleine bronbereiken, geen volledige grote logs. Eén samenvatting plus relevante bewijsregels is meestal voldoende.
 
----
+## 2. Evidence Engine: bestaand hulpmiddel voor cohortanalyse
 
-## How to Find Current Logs
+Bronnen: `tools/evidence/cli.py`, `tools/evidence/db.py`, `tools/evidence/pipeline.py`, `config/evidence_policy.yaml`, `docs/EVIDENCE_SCHEMA.md`. De database wordt read-only geopend met query-only en authorizer. De CLI schrijft uitsluitend een afzonderlijk rapport als je `--json-out` opgeeft.
 
-### Pattern: Log files are timestamped at bot startup
-
-```bash
-# Find MOST RECENT log for each bot type
-ls -lt logs/logs_multi_coin_grid_v2_20*.log | head -1        # Kraken EUR
-ls -lt logs/logs_multi_coin_grid_v2_usd_20*.log | head -1    # Kraken USD
-ls -lt logs/logs_spot_grid_bitget_20*.log | head -1          # Bitget Spot
-ls -lt logs/logs_futures_grid_bitget_20*.log | head -1       # Bitget Futures
-
-# Rotated logs (newest = .log, oldest = .log.10)
-# .log   = current/most recent (~2MB initially)
-# .log.1 = 1 rotation ago (~20MB each)
-# .log.2, .log.3, etc = progressively older
-# .log.200 = oldest retained
-
-# Example: Find log with specific timestamp range
-ls -la logs/logs_multi_coin_grid_v2_usd_2026-02-24*.log*
-```
-
-### Daily Reports (WHY-NO-TRADE summaries)
+Vanaf de repo-root, in de bestaande projectvenv:
 
 ```bash
-# Kraken EUR reports (format: kraken_multi_coin_grid_eur_report_YYYYMMDD.log)
-ls -lt logs/kraken_multi_coin_grid_eur_report_*.log | head -5
-
-# Kraken USD reports
-ls -lt logs/kraken_multi_coin_grid_usd_report_*.log | head -5
-
-# Bitget USDT reports
-ls -lt logs/bitget_multi_coin_grid_report_*.log | head -5
-
-# Example output - shows hourly rejection breakdown:
-# Top Rejection Reasons:
-#   1. NO_ORDERBOOK_DATA: 967 (42.1%) [SMART_ENTRY]
-#   2. RSI_OVERSOLD: 234 (10.2%) [SMART_ENTRY]
-#   3. ACCEL_FALLING_KNIFE: 97 (4.2%) [SMART_ENTRY]
+python -m tools.evidence.cli --help
 ```
 
-### Event Logs (JSONL structured events)
+Voorbeeldsjabloon; vul expliciete Unix-seconden in, geen letterlijk START/END uitvoeren:
+
+```text
+python -m tools.evidence.cli --database data/spot_grid_bitget.sqlite --controller-id spot_grid_bitget --quote USDT --period-start START_EPOCH --period-end END_EPOCH --json
+```
+
+- Periodefilter geldt voor **close_timestamp**, beide grenzen inclusief. Voor aaneengesloten halfopen perioden voorkom je dubbele grensrecords expliciet. 'Gesloten in deze periode' betekent niet 'gestart in deze run'.
+- Output bevat views A/B/C, accountingchecks, fill-attributie via order-ID, configfingerprints, datakwaliteit, bootstrap en een policy-oordeel. A blijft het all-in resultaat; B is geen counterfactual 'zonder bugs'.
+- Lees drempels uit de actuele policy; kopieer geen 30-trades/14-dagenregels naar agents. Bewaar policyversie en gebruikte parameters. Verander policy/drempels niet om PASS te krijgen.
+- De CLI biedt geen contract-/baselineargumenten. Zonder vooraf vastgelegd experimentcontract kan hij geen PASS leveren. Een verdict is het oordeel binnen die policy, geen bewijs van toekomstige winst of vrijgave voor live.
+- De Engine gebruikt onder meer opgeslagen executor-P&L en geclassificeerde restinventory. Een geslaagde identiteit is geen onafhankelijke exchange-reconciliatie; vermeld onzekerheid/heuristieken en controleer conflicten met fills.
+- `--quote` is een opgegeven label, geen valutaconversie of bewezen datasetfilter. Controleer controller, connector en quote van de bron; meng geen venues/valuta's.
+- Configfingerprint is geen runtime-SHA. Hij laat velden weg volgens de policy en reduceert lijsten tot hun lengte; gelijkheid bewijst geen byte-identieke configuratie.
+- `input_hash` gebruikt databasebestandmetadata en policyversie, geen volledige inhoud of WAL. Gebruik hem niet alleen voor cache/reproduceerbaarheidsbewijs. Bij veranderende live data: vaste cutoff en uitleestijd; voor exact herhalen een consistente SQLite-backup naar een afzonderlijke analysebestemming. Kopieer niet alleen een actieve .sqlite zonder WAL-consistentie.
+
+Voor één executor is een volledige Engine-run meestal onnodig. `tools/evidence/reconcile.py` is een libraryfunctie, geen zelfstandige CLI.
+
+## 3. ARBI Analytics: optioneel beschikbare read-only tools
+
+Gebruik deze alleen wanneer ze werkelijk in de sessie beschikbaar zijn. Onderstaande namen zijn functionele toolnamen, geen universele MCP-server-ID's. Voeg geen verzonnen MCP-wildcards toe aan agentfrontmatter. Zonder connector gebruik je de lokale tools hierboven.
+
+Historische aansluiting: `docs/MCP/ARBI_MCP_Overdracht_2026-11-05.md`. De MCP-service staat afzonderlijk van Hummingbot; beschikbaarheid in ChatGPT bewijst geen configuratie in Copilot. De agentheaders bevatten alleen ingebouwde tools. Voeg een MCP-namespace pas toe na verificatie via de toolsconfiguratie van de gebruikte editor/harness; geen service- of tunnelherstart als onderdeel van een analyse.
+
+| Doel | Relevante tools |
+|---|---|
+| Bron/schema vinden | `get_database_overview`, `get_database_schema` |
+| Gesloten grids en overzicht | `get_closed_trades`, `get_performance_summary` |
+| Eén dossier/context | `get_trade_dossier`, `get_executor_context` |
+| BUY-/post-fillmetingen | `get_risk_snapshots` |
+| Afrekening / beslissingen / regime | `get_accounting_ledger`, `get_buy_decision_history`, `get_regime_events`, `get_regime_analysis` |
+| Dekking en kwaliteit | `get_data_quality_report` |
+
+Vraag alleen benodigde databases, periodes en IDs op. Dossierpreviews kunnen worden afgekapt; haal resterende pagina's gericht op als de conclusie volledigheid vereist. Lees schema vóór generieke query's. Schaal al gedecodeerde bedragen niet opnieuw met 1e8. Een ledger-event bewijst op zichzelf geen gerealiseerde winst; behoud de bronkwalificatie voor authoritative/estimated P&L.
+
+## 4. Bestaande scripts: belangrijke grenzen
+
+| Hulpmiddel | Werkelijke interface / beperking op referentiecommit |
+|---|---|
+| `multi_coin_grid_pro/tools/analyze_bitget_recovery.py` | CLI: `--trade-db`, `--snapshot-db`, `--log-prefix`, `--run-start`, `--cutoff`. Read-only SQLite; Markdown naar stdout. Defaults en verplichte referentie-executors horen bij de run van 27–29 november 2026. **Geen generieke nieuwste-run-analyzer**: ontbrekende vaste referenties veroorzaken een fout. Verbreed een cohort niet om die check te omzeilen. |
+| `tools/analyze_trading_performance.py` | CLI: `--db`, `--start`, `--end`, `--top`. Historische fallback koppelt op pair/tijd en gebruikt floats; SQLite wordt zonder mode=ro geopend. Exploratief, niet automatisch de financiële waarheid. Gebruik een consistente analysekopie bij de strikte read-only werkwijze. |
+| `tools/analyze_fill_risk.py` | CLI: `--db`, `--start`, `--end`, `--log-file`, `--snapshot-db`. Snapshotmodus leest FillRiskSnapshot, niet de periodieke PostFillRiskSnapshot; --start/--end worden daar niet toegepast. DB-modus hergebruikt de legacy performance-analyzer. |
+| `multi_coin_grid_pro/tools/momentum_paper_analyzer.py` | Parsermodule; geen eigen command-line interface. Gebruik een bestaande aanroeper indien passend; behandel paper niet als live. |
+
+Herstelscript: midpoint-reconstructie, veronderstelde toekomstige SELL-fee 0,1%, vaste referentie-P&L-check. Het meet niet automatisch iedere BUY-fase of ieder intratick herstel. Open-executorkoppeling op pair/tijd is ambigu bij overlap. Controleer deze aannames voordat je een rapport hergebruikt. Een ontbrekende capability is een afgebakend vervolgwerkpunt; maak niet automatisch een tweede analyzer.
+
+## 5. Bronnen en padcontrole
+
+Deze paden zijn aanknopingspunten; bevestig effectieve config en aanwezige bestanden voordat je queryt. Databasebestanden kunnen buiten Git staan.
+
+| Bot | Config | Trade-DB |
+|---|---|---|
+| Bitget spot | `multi_coin_grid_pro/spot_bitget/config/spot_grid_bitget.yaml` | `data/spot_grid_bitget.sqlite` |
+| Kraken EUR | `multi_coin_grid_pro/config/spot_grid_kraken_eur.yaml` | `data/multi_coin_grid_v2.sqlite` |
+| Kraken USD | `multi_coin_grid_pro/config/spot_grid_kraken_usd.yaml` | `data/multi_coin_grid_v2_usd.sqlite` |
+| OKX spot | `multi_coin_grid_pro/spot_okx/config/spot_grid_okx.yaml` | `data/spot_grid_okx.sqlite` |
+
+Voor Bitget is controller_id doorgaans spot_grid_bitget; bevestig dit in de bron. Quotevaluta voor andere bots niet afleiden uit hun naam.
+
+- `data/fill_risk_snapshots.db`: inspecteer FillRiskSnapshot en PostFillRiskSnapshot; koppel op executor-ID en eventueel bot-instance.
+- `data/trading_decision_telemetry_spot_grid_bitget.db`: inspecteer decisions/executor_events en hun schema, niet aannemen dat ieder event ook tekstlog heeft.
+- `logs/logs_spot_grid_bitget_*.log*`, `logs/bitget_multi_coin_grid_report_*.log`, eventueel `logs/archive/bitget/`: selecteer run én tijddekking. Andere bots hebben hun eigen prefix.
+- Events/cooldowns kunnen gedeelde opslag hebben; filter op instance/controller waar beschikbaar. Lees hun effectieve pad uit config/initialisatie.
+
+## 6. Read-only queries en definities
+
+Gebruik SQLite `mode=ro` of CLI `-readonly`; controleer eerst dat het bestand bestaat. Geen migraties, PRAGMA-writes of live tabelwijzigingen. Voor een eigen verbinding is `PRAGMA query_only=ON` aanvullend toegestaan; het wijzigt geen productieschema.
 
 ```bash
-# Kraken USD events
-ls -lt logs/events_usd/events_*.jsonl | head -5
-
-# Bitget events
-ls -lt logs/events/events_*.jsonl | head -5
-
-# Query specific event types
-grep "gate_denied" logs/events_usd/events_*.jsonl | tail -20
-grep "gate_passed" logs/events/events_*.jsonl | tail -20
-
-# Common reason codes in events:
-# - NO_ORDERBOOK_DATA     # Exchange not sending orderbook
-# - STALE_PRICE           # Price data older than max_price_age_ms
-# - RSI_OVERBOUGHT        # RSI > rsi_buy_max
-# - RSI_OVERSOLD          # RSI < rsi_extreme_low
-# - ACCEL_FALLING_KNIFE   # Rapid downward acceleration
-# - VWAP_DEVIATION_TOO_HIGH
-# - SPREAD_TOO_WIDE       # Bid-ask spread > max_spread_pct
+sqlite3 -readonly data/spot_grid_bitget.sqlite '.schema Executors'
+sqlite3 -readonly data/spot_grid_bitget.sqlite '.schema TradeFill'
 ```
 
----
+Controleer schema/serialisatie voordat je berekent. In de geverifieerde TradeFill-opslag zijn amount, price en trade_fee_in_quote geschaald met **1e8**; SQL gebruikt de REAL-literal 1e8 om integerdeling te voorkomen. Executors gebruiken doorgaans epochseconden, TradeFill/Order milliseconden. Bewaar UTC voor berekeningen en vermeld de lokale tijdzone expliciet.
 
-## Databases
+- Een fill is een uitvoering, een order kan meerdere fills hebben, een executor kan meerdere orders hebben. Dedupeer met aanwezige event-/exchange-trade-ID en order-ID; niet op alleen tijd/prijs.
+- Koppel executors via hun vastgelegde order-ID's. Coin + venster is hoogstens een gelabelde benadering.
+- Netto base = gekochte base minus basefees minus verkochte/overgedragen base, met eventuele SELL-basefees en aantoonbare correcties. Bruto BUY minus SELL zonder fees is geen nettovoorraad.
+- Quote-fee-equivalent dient voor kostenvergelijking; flat_fees in verschillende tokens niet optellen. Verwerk basefees precies één keer in kostbasis/resultaat.
+- Voor volledig afgerekende posities vergelijk je verkoopopbrengst minus toegewezen koopkost minus nog niet verwerkte fees. Bij open inventory/dust: splits kasstroom, gerealiseerde P&L en waardering; geen verzonnen gerealiseerde winst.
+- Lees close_type uit `hummingbot/strategy_v2/models/executors.py` en status uit de actuele enum/serialisatie. Gebruik niet status='COMPLETED' zonder schemabewijs. FAILED is een status/afsluitreden, geen universele restartdiagnose.
+- Een schermtotaal, samenvatting en executortotaal moeten eerst dezelfde periode, scope, inventory en feebehandeling hebben. Een verschil is nog geen bug.
 
-### Main Trading Databases (SQLite)
+## 7. Herstel, regime en runtimebewijs
 
-| Bot | Database Path | controller_id |
-|-----|---------------|---------------|
-| Kraken EUR | `data/multi_coin_grid_v2.sqlite` | `multi_coin_grid` |
-| Kraken USD | `data/multi_coin_grid_v2_usd.sqlite` | `multi_coin_grid_usd` |
-| Bitget Spot | `data/spot_grid_bitget.sqlite` | `spot_grid_bitget` |
-| OKX Spot | `data/spot_grid_okx.sqlite` | `spot_grid_okx` |
-| Bitget Futures | `data/futures_grid_bitget.sqlite` | `futures_grid_bitget` |
+Effectieve `post_fill_sampling_start_fill=1` betekent meten vanaf de eerste **completed BUY**, niet vanaf iedere deelfill. Controleer de waarde per executor en de daadwerkelijk opgeslagen samples; `soft_risk_baseline_fills` is een andere instelling.
 
-### Database Schema (Important Tables)
+Voor een netto resterende basehoeveelheid q en nog te dekken quotekosten C is bij uitsluitend proportionele quote-SELL-fee f een indicatief break-even C / (q × (1−f)). Verwerk reeds gerealiseerde SELL-opbrengst/fees en basefees consequent; andere feevaluta/flat fees vragen een aangepast model. q=0 heeft geen resterende break-evenprijs.
 
-**TradeFill** - Actual executed trades:
-```sql
--- Note: amount, price and trade_fee_in_quote are stored as BIGINT, ALL scaled by 1e8.
--- (Corrected 2026-10-04: amount was previously documented as 1e9, which is wrong.
---  Proof: order 1381052760 has amount 12162587330; /1e8 = 121.62587330, exactly the
---  executed_amount_base in Executors.custom_info.filled_orders for that order.)
--- Always write the divisor as the REAL literal 1e8: SQLite truncates price/100000000
--- to zero via integer division.
--- trade_fee is JSON: {"fee_type", "percent", "flat_fees":[{"token", "amount"}]}.
--- For BUY orders the flat_fee token is the BASE asset, so flat_fees amounts must
--- never be summed across rows. Use trade_fee_in_quote/1e8 instead.
-SELECT datetime(timestamp/1000, 'unixepoch', 'localtime') as time,
-       trade_type, base_asset,
-       amount/1e8 as qty,
-       price/1e8 as px,
-       (amount/1e8)*(price/1e8) as value,
-       order_id
-FROM TradeFill WHERE base_asset='BTC' ORDER BY timestamp DESC LIMIT 20;
-```
+Rapporteer **waargenomen** break-even met samplecadans/gaten en censoring bij volgende fill/exit/cutoff. Midpoint is geen gegarandeerde verkoopprijs; bid, depth en slippage kunnen ontbreken. Geen conclusie 'nooit hersteld' uit ontbrekende of 45–65 s gesamplede gegevens.
 
-**Order** - All orders placed:
-```sql
-SELECT datetime(creation_timestamp/1000, 'unixepoch', 'localtime') as time,
-       id, symbol, order_type, last_status, exchange_order_id,
-       amount/1e8 as qty, price/1e8 as px
-FROM "Order" WHERE symbol LIKE '%BTC%' ORDER BY creation_timestamp DESC LIMIT 20;
-```
+Entryregime komt uit het executor-/entryevent met timestamp; het huidige globale BULL/CHOP/BEAR op het scherm is geen historische entrylabel en geen bewijs van de trend van die coin.
 
-**Executors** - Grid executor state.
+Bewijs runtimeversie met daadwerkelijk gelogde SHA/configsnapshot indien aanwezig. Anders: processtart + beschikbare bronversie als afgeleid bewijs, exacte geladen SHA ONBEKEND. Config-hash/fingerprint is geen codeversie. Een push, mtime of nieuwe logrotatie bewijst geen herstart.
 
-> **Note**: `closed_executors_buffer = 0` (since May 2026) — executors are written to DB immediately on close, no lag.
+## 8. Onderhoud en afsluiten
 
-```sql
-SELECT id,
-       datetime(timestamp, 'unixepoch', 'localtime') as start_time,
-       datetime(close_timestamp, 'unixepoch', 'localtime') as end_time,
-       close_type,
-       ROUND(net_pnl_quote, 4) as pnl,
-       json_extract(config, '$.trading_pair') as pair,
-       json_extract(custom_info, '$.entry_regime') as entry_regime,
-       json_extract(custom_info, '$.realized_buy_size_quote') as bought,
-       json_extract(custom_info, '$.realized_sell_size_quote') as sold,
-       json_extract(custom_info, '$.held_position_value') as held
-FROM Executors ORDER BY close_timestamp DESC LIMIT 10;
-```
+Na een wijziging aan analyzer-CLI, schema, policy of executorsemantiek: werk alleen de relevante sectie en agent bij. Voor een nieuw duurzaam analysescript leg je doel, exacte interface/argumenten, vereiste inputs, read-only of effectgedrag, periode-/cohortscope en datakwaliteitsbeperkingen vast. Tijdelijke eenmalige scripts worden niet in de toolkeuze opgenomen en worden na gebruik verwijderd. Behandel oude rapporten als historische bronnen. Hergebruik controles wanneer inputs ongewijzigd zijn; onderzoek alleen nieuwe conflicten.
 
-**close_type enum:**
-| Value | Name | Meaning |
-|-------|------|---------|
-| 1 | TIME_LIMIT | Max hold time reached |
-| 2 | STOP_LOSS | Stop loss triggered |
-| 3 | TAKE_PROFIT | Take profit hit (normal win) |
-| 4 | TRAILING_STOP | Trailing stop triggered |
-| 5 | EARLY_STOP | Controller requested early close (regime flip, etc.) |
-| 8 | FAILED | Bot restarted mid-trade — coins may be orphaned in wallet |
-| 11 | CLOSE_ORDER_FAILED | Close order placement failed |
-| 12 | NO_PROGRESS_TIMEOUT | Stuck after buy, no sell progress |
-| 13 | HARD_CAP_TIME_LIMIT | Absolute max hold time exceeded |
-
-**custom_info JSON fields (saved at close):**
-- `entry_regime` — market regime at entry: `BULL`, `CHOP`, or `BEAR`
-- `entry_trend_pct` — trend momentum % at entry
-- `entry_grid_score` — composite score dict at entry
-- `realized_buy_size_quote` — total bought (quote)
-- `realized_sell_size_quote` — total sold (quote)
-- `held_position_value` — value still held at close (> 0 = potential orphan)
-- `early_stop_reason` — text reason for EARLY_STOP closes
-
-### Cooldown Databases
-
-| Bot | Database Path |
-|-----|---------------|
-| Default (EUR) | `data/cooldowns.db` |
-| Kraken EUR | `data/cooldowns_eur.db` |
-| Kraken USD | `data/cooldowns_usd.db` |
-
-```sql
--- Check active cooldowns
-sqlite3 data/cooldowns_usd.db "SELECT * FROM symbol_cooldowns"
-```
-
----
-
-## Common Analysis Queries
-
-### Log Analysis
-
-```bash
-# Count fills/trades
-grep -iE "FILL|filled|OrderFilledEvent" logs/logs_multi_coin_grid_v2_usd_*.log* | wc -l
-
-# Check errors
-grep -iE "ERROR|Exception|Failed" logs/logs_multi_coin_grid_v2_usd_*.log | tail -50
-
-# SmartEntry rejections (why no buy)
-grep -E "REJECTED|NO BUY|blocked" logs/logs_*.log | tail -20
-
-# Budget blocks (insufficient capital)
-grep -E "US-004 BUDGET BLOCKED|Insufficient free capital" logs/logs_*.log | tail -20
-
-# Executor state issues
-grep -E "PHASE 3.5|Close order pending|external.*close" logs/logs_*.log | tail -20
-
-# Check active positions
-grep -E "slots used" logs/logs_*.log | tail -10
-
-# Network/connectivity issues
-grep -E "disconnect|reconnect|timeout|Insufficient balance" logs/logs_*.log | tail -20
-```
-
-### Database Summary Queries
-
-```bash
-# Trades breakdown by coin (last session)
-sqlite3 data/multi_coin_grid_v2_usd.sqlite \
-  "SELECT base_asset, trade_type, COUNT(*) as cnt,
-          SUM(amount/1e8) as total_qty
-   FROM TradeFill GROUP BY base_asset, trade_type ORDER BY base_asset"
-
-# Net position per coin
-sqlite3 data/multi_coin_grid_v2_usd.sqlite \
-  "SELECT base_asset,
-          SUM(CASE WHEN trade_type='BUY' THEN amount ELSE -amount END)/1e8 as net_qty
-   FROM TradeFill GROUP BY base_asset HAVING net_qty != 0"
-
-# Recent orders with status
-sqlite3 data/multi_coin_grid_v2_usd.sqlite \
-  "SELECT datetime(creation_timestamp/1000, 'unixepoch', 'localtime') as time,
-          symbol, order_type, last_status
-   FROM 'Order' ORDER BY creation_timestamp DESC LIMIT 15"
-```
-
----
-
-## Key Code Files
-
-| Component | Path |
-|-----------|------|
-| **Grid Executor** | `hummingbot/strategy_v2/executors/grid_executor/grid_executor.py` |
-| Main Controller | `multi_coin_grid_pro/controllers/multi_coin_grid_controller.py` |
-| Config Model | `multi_coin_grid_pro/controllers/multi_coin_grid_config.py` |
-| Budget Allocator | `multi_coin_grid_pro/utils/budget_allocator.py` |
-| Trend Calculator | `multi_coin_grid_pro/utils/trend_calculator.py` |
-| SmartEntry Filter | `multi_coin_grid_pro/filters/smart_entry_filter.py` |
-| Staleness Guard | `multi_coin_grid_pro/utils/staleness_guard.py` |
-| Pair Health Monitor | `multi_coin_grid_pro/utils/pair_health_monitor.py` |
-
-### Grid Executor Critical Methods
-
-| Method | Purpose |
-|--------|---------|
-| `control_close_process()` | Manages executor close state machine |
-| `adjust_close_order_stuck()` | Escalates stuck close orders |
-| `start_forced_close()` | Two-phase unwind (graceful → aggressive) |
-| `control_shutdown_process()` | Final cleanup before termination |
-
----
-
-## Common Issues & Debugging
-
-### Type-8 (FAILED) Losses — Zombie Close + Orphan Pattern
-
-**Symptom:** `net_pnl_quote = -(full buy amount)` in DB, coins still in exchange wallet.
-
-**How it happens:**
-1. Bot buys coins (e.g. 19 UNI for $77)
-2. Close order placed as LIMIT_MAKER — price moves, order never fills ("zombie_close")
-3. `NO_PROGRESS_TIMEOUT` tries to force-close but `FEE_AWARE_EXIT_BLOCKED` prevents it
-4. Bot restarts → executor reconciled as FAILED, `held_position_value=0`
-5. DB records `net_pnl = -(buy_size)` — coins remain in wallet as orphans
-
-**Check in logs:**
-```bash
-grep -E "zombie_close|FAILED.*orphan|auto_sell|held_position" logs/logs_*.log | tail -20
-```
-
-**Check in DB:**
-```sql
-SELECT json_extract(config, '$.trading_pair') as pair,
-       net_pnl_quote,
-       json_extract(custom_info, '$.held_position_value') as held,
-       datetime(close_timestamp, 'unixepoch') as closed
-FROM Executors WHERE close_type = 8
-ORDER BY close_timestamp DESC LIMIT 20;
-```
-
-**Prevention:** `auto_sell_orphaned_positions: true` in YAML config — on restart, orphaned coins are auto-sold.
-
----
-
-### "Bot bought but didn't sell" (Stuck Position)
-
-**Symptom:** Logs show "PHASE 3.5: Close order pending" repeating indefinitely
-
-**Root causes:**
-1. **Order filled but not detected** - Order removed from `in_flight_orders` after fill
-2. **External close detection** - Using `get_available_balance()` instead of `get_balance()`
-3. **Race condition** - Balance check during pending order
-
-**Debug steps:**
-```bash
-# Find the stuck executor
-grep "PHASE 3.5.*Close order pending" logs/logs_*.log | tail -5
-
-# Check if order is actually filled in database
-sqlite3 data/multi_coin_grid_v2_usd.sqlite \
-  "SELECT last_status FROM 'Order' WHERE id='<order_id>'"
-
-# Check current balance on exchange vs database
-grep "total_balance:" logs/logs_*.log | tail -5
-```
-
-### "Insufficient balance" / "Reserved too high"
-
-**Symptom:** `US-004 BUDGET BLOCKED` with `reserved > balance`
-
-**Root cause:** An executor is reserving capital but stuck
-
-**Debug:**
-```bash
-# Find what's reserving capital
-grep "reserved=" logs/logs_*.log | tail -5
-
-# Check active executors
-grep "slots used" logs/logs_*.log | tail -5
-```
-
-### "No trades happening" (All filters passing but no buys)
-
-**Check reasons:**
-```bash
-# RSI overbought
-grep "overbought" logs/logs_*.log | tail -10
-
-# Spread too wide
-grep "Spread too wide" logs/logs_*.log | tail -10
-
-# Trend filter
-grep "consensus=.*passes=False" logs/logs_*.log | tail -10
-
-# Stale data
-grep "STALE" logs/logs_*.log | tail -10
-```
-
----
-
-## Config Locations
-
-### Main Configs
-
-| Bot | Config Path |
-|-----|-------------|
-| Kraken EUR | `multi_coin_grid_pro/config/spot_grid_kraken_eur.yaml` |
-| Kraken USD | `multi_coin_grid_pro/config/spot_grid_kraken_usd.yaml` |
-| Bitget Spot | `multi_coin_grid_pro/spot_bitget/config/spot_grid_bitget.yaml` |
-| Bitget Futures | `multi_coin_grid_pro/spot_bitget/config/futures_grid_bitget.yaml` |
-
-### Key Config Parameters
-
-```yaml
-# Budget & Position Sizing
-capital_per_coin: 300          # USD/EUR per coin
-max_active_grids: 4            # Max concurrent positions
-min_order_size_quote: 15       # Minimum order size
-
-# SmartEntry Filters
-rsi_buy_max: 68                # Don't buy above this RSI
-rsi_extreme_low: 18            # Oversold threshold
-max_spread_pct: 0.3            # Max bid-ask spread
-
-# Timeouts
-no_fill_timeout_seconds: 120
-no_progress_timeout_seconds: 5400  # 90 minutes
-
-# Dynamic Pair Discovery
-use_dynamic_pair_discovery: true
-trading_pairs_blacklist: [...]
-```
-
----
-
-## Test Commands
-
-```bash
-# Run all multi_coin_grid_pro tests
-pytest multi_coin_grid_pro/tests/ -v
-
-# Run specific test
-pytest multi_coin_grid_pro/tests/utils/test_budget_allocator.py -v
-
-# Syntax check grid_executor
-python -m py_compile hummingbot/strategy_v2/executors/grid_executor/grid_executor.py
-```
-
----
-
-## Analysis Request Examples
-
-When user asks to analyze a bot, use these patterns:
-
-### "Analyze last run of Kraken EUR"
-1. Find latest log: `ls -lt logs/logs_multi_coin_grid_v2_*.log | head -1`
-2. Check errors: `grep -iE "ERROR|Exception" <logfile> | tail -30`
-3. Count fills: `grep -i "fill" <logfile> | wc -l`
-4. Check report: `ls -lt logs/kraken_multi_coin_grid_eur_report_*.log | head -1`
-
-### "Analyze last run of Bitget"
-1. Find latest log: `ls -lt logs/logs_spot_grid_bitget_*.log | head -1`
-2. Check errors: `grep -iE "ERROR|Exception" <logfile> | tail -30`
-3. Count fills: `grep -i "fill" <logfile> | wc -l`
-4. Check report: `ls -lt logs/bitget_multi_coin_grid_report_*.log | head -1`
-
-### "Check PnL for Kraken USD"
-1. Find report: `ls -lt logs/kraken_multi_coin_grid_usd_report_*.log | head -1`
-2. Read report: `cat <reportfile>`
-3. Query database: `sqlite3 data/multi_coin_grid_v2_usd.sqlite "SELECT ..."`
-
-### "Why is bot not trading?"
-1. Check logs for blocks: `grep -iE "blocked|denied|rejected|cooldown" <logfile> | tail -30`
-2. Check cooldowns: `sqlite3 data/cooldowns.db "SELECT * FROM cooldowns WHERE expires_at > datetime('now')"`
-3. Check kill switch: `grep -i "kill.?switch" <logfile> | tail -10`
-4. Check connectivity: `grep -E "disconnect|timeout" <logfile> | tail -10`
-
----
-
-## Workspace Structure
-
-```
-/home/mo/repos/hummingbot/
-├── .github/
-│   ├── copilot-instructions.md    # Main AI instructions
-│   ├── analysis-context.md        # This file
-│   └── agents/
-│       ├── planner.agent.md
-│       ├── implementer.agent.md
-│       └── reviewer.agent.md
-├── multi_coin_grid_pro/           # Strategy code
-│   ├── controllers/
-│   ├── utils/
-│   ├── filters/
-│   ├── core/
-│   ├── persistence/
-│   ├── observability/
-│   ├── config/                    # Kraken configs
-│   ├── spot_bitget/config/        # Bitget configs
-│   ├── data/                      # Monitoring DB
-│   └── tests/
-├── logs/                          # All log files
-│   └── events/                    # JSONL event logs
-├── data/                          # SQLite databases
-└── hummingbot/                    # Hummingbot core
-```
-
----
-
-*Last updated: 2026-02-19*
+Rapporteer kort: scope/cutoff, gebruikte tool en relevante versie, datadekking/kwaliteit, bewijs, onzekerheid en volgende beslissing. Een technische fix is geen bewijs van positieve strategie-expectancy. Geen automatische tuning, blacklist, cleanup of botrestart.
