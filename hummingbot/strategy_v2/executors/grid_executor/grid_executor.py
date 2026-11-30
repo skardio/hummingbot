@@ -1566,14 +1566,10 @@ class GridExecutor(ExecutorBase):
                 current_price=adjusted_price,
                 stage="graceful_unwind",
             ):
-                self._unwind_phase = "NONE"
-                self._unwind_close_reason = None
-                self._timeout_close_triggered = False
-                self._timeout_close_type = None
+                # Keep the unwind lifecycle intact. Resetting to RUNNING here
+                # re-enables normal grid entries while a stop is still pending.
                 self._closing_in_progress = False
                 self._close_order_id = None
-                self.close_type = None
-                self._status = RunnableStatus.RUNNING
                 return
 
             # 🔧 FIX: Try to place order regardless of size - let exchange reject if needed

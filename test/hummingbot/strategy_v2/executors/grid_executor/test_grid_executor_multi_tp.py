@@ -991,6 +991,156 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
         self.assertIs(self.executor._close_order, replacement)
         self.assertEqual(self.executor._early_stop_reason, EarlyStopReason.PROFIT_LOCK)
 
+    async def test_fee_blocked_profit_lock_does_not_restart_grid_entries(self):
+        for oid in ("BUY-1", "BUY-2", "BUY-3"):
+            self.fill(oid, Decimal("6.84"))
+        for _ in range(3):
+            await self.tick()
+            self.confirm_sells()
+
+        self.connector.quantize_order_amount.side_effect = lambda pair, amount: amount
+        self.connector.quantize_order_price.side_effect = lambda pair, price: price
+        self.connector.get_available_balance.side_effect = (
+            lambda asset: Decimal("1000") if asset == "USDT" else self.ex.available()
+        )
+        self.strategy.buy.side_effect = lambda *args, **kwargs: "UNEXPECTED-BUY"
+
+        active_orders = [
+            level.active_open_order
+            for level in self.executor.grid_levels
+            if level.active_open_order is not None
+        ] + [
+            level.active_close_order
+            for level in self.executor.grid_levels
+            if level.active_close_order is not None
+        ]
+
+        def acknowledge_cancel(connector_name, trading_pair, order_id):
+            for tracked in active_orders:
+                if tracked and tracked.order_id == order_id and tracked.order:
+                    tracked.order.current_state = OrderState.PENDING_CANCEL
+
+        self.strategy.cancel.side_effect = acknowledge_cancel
+        orchestrator = object.__new__(ExecutorOrchestrator)
+        orchestrator.active_executors = {"spot_grid_bitget": [self.executor]}
+        orchestrator.logger = MagicMock(return_value=MagicMock())
+        stop_action = SimpleNamespace(
+            controller_id="spot_grid_bitget",
+            executor_id=self.executor.config.id,
+            keep_position=False,
+            early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+        )
+        orchestrator.stop_executor(stop_action)
+        unwind_started_ts = self.executor._unwind_started_ts
+        unwind_close_reason = self.executor._unwind_close_reason
+        for oid in ("BUY-4", "SELL-1", "SELL-2", "SELL-3"):
+            self.confirm_cancel(oid)
+        canceled_buy_level = self.buy_levels[-1]
+
+        def candidates_after_reset():
+            if self.executor.status == RunnableStatus.RUNNING:
+                return [canceled_buy_level]
+            return []
+
+        with patch.object(GridExecutor, "_fee_aware_close_allowed", return_value=False), \
+                patch.object(GridExecutor, "get_price", return_value=Decimal("3.23")), \
+                patch.object(GridExecutor, "_close_price_unreliable", return_value=False), \
+                patch.object(GridExecutor, "get_open_orders_to_create", side_effect=candidates_after_reset), \
+                patch.object(GridExecutor, "_check_timeout_triggers", return_value=False), \
+                patch.object(GridExecutor, "_get_fee_rates", return_value=(Decimal("0.001"), Decimal("0.001"))), \
+                patch.object(GridExecutor, "_sleep", new=AsyncMock()):
+            for _ in range(5):
+                self.clock[0] += 6
+                await self.executor.control_task()
+                orchestrator.stop_executor(stop_action)
+
+        self.strategy.buy.assert_not_called()
+        self.assertEqual(self.executor._early_stop_reason, EarlyStopReason.PROFIT_LOCK)
+        self.assertEqual(self.executor._unwind_phase, "GRACEFUL")
+        self.assertEqual(self.executor.status, RunnableStatus.CLOSING)
+        self.assertEqual(self.executor._unwind_started_ts, unwind_started_ts)
+        self.assertIs(self.executor._unwind_close_reason, unwind_close_reason)
+        self.assertIsNone(self.executor._close_order_id)
+        self.assertFalse(self.executor._closing_in_progress)
+
+        with patch.object(GridExecutor, "_fee_aware_close_allowed", return_value=True), \
+                patch.object(GridExecutor, "get_price", return_value=Decimal("3.23")), \
+                patch.object(GridExecutor, "_close_price_unreliable", return_value=False), \
+                patch.object(GridExecutor, "_check_timeout_triggers", return_value=False), \
+                patch.object(GridExecutor, "_get_fee_rates", return_value=(Decimal("0.001"), Decimal("0.001"))), \
+                patch.object(GridExecutor, "_sleep", new=AsyncMock()):
+            await self.executor.control_task()
+
+        replacement = self.executor._close_order
+        self.assertIsNotNone(replacement)
+        self.assertEqual(self.ex.pending[replacement.order_id].amount, Decimal("20.52"))
+        self.assertEqual(self.tracked_position(), Decimal("20.52"))
+        self.assertEqual(self.ex.sell_count, 4)
+
+    async def test_fee_blocked_timeout_escalates_without_new_entry_or_terminal_bypass(self):
+        for oid in ("BUY-1", "BUY-2", "BUY-3"):
+            self.fill(oid, Decimal("6.84"))
+        for _ in range(3):
+            await self.tick()
+            self.confirm_sells()
+
+        self.executor.config.custom_info = {
+            **(self.executor.config.custom_info or {}),
+            "close_grace_sec": 1,
+        }
+        self.connector.quantize_order_amount.side_effect = lambda pair, amount: amount
+        self.connector.quantize_order_price.side_effect = lambda pair, price: price
+        self.strategy.buy.side_effect = lambda *args, **kwargs: "UNEXPECTED-BUY"
+        baseline_sell_count = self.ex.sell_count
+
+        active_orders = [
+            level.active_open_order
+            for level in self.executor.grid_levels
+            if level.active_open_order is not None
+        ] + [
+            level.active_close_order
+            for level in self.executor.grid_levels
+            if level.active_close_order is not None
+        ]
+
+        def acknowledge_cancel(connector_name, trading_pair, order_id):
+            for tracked in active_orders:
+                if tracked and tracked.order_id == order_id and tracked.order:
+                    tracked.order.current_state = OrderState.PENDING_CANCEL
+
+        self.strategy.cancel.side_effect = acknowledge_cancel
+        self.executor.early_stop(
+            keep_position=False,
+            reason=EarlyStopReason.PROFIT_LOCK,
+        )
+        self.clock[0] += 2
+        unwind_started_ts = self.executor._unwind_started_ts
+
+        with patch.object(GridExecutor, "_fee_aware_close_allowed", return_value=False), \
+                patch.object(GridExecutor, "get_open_orders_to_create", return_value=[self.buy_levels[-1]]), \
+                patch.object(self.executor, "_place_aggressive_close_orders", new=AsyncMock()) as aggressive:
+            for _ in range(3):
+                await self.tick()
+
+        aggressive.assert_not_called()
+        self.strategy.buy.assert_not_called()
+        self.assertEqual(self.executor._unwind_phase, "GRACEFUL")
+        self.assertEqual(self.executor._unwind_started_ts, unwind_started_ts)
+        self.assertEqual(self.ex.sell_count, baseline_sell_count)
+
+        for oid in ("BUY-4", "SELL-1", "SELL-2", "SELL-3"):
+            self.confirm_cancel(oid)
+        with patch.object(GridExecutor, "get_open_orders_to_create", return_value=[self.buy_levels[-1]]), \
+                patch.object(GridExecutor, "_fee_aware_close_allowed", return_value=False) as fee_guard, \
+                patch.object(self.executor, "_place_aggressive_close_orders", new=AsyncMock()) as aggressive:
+            await self.tick()
+
+        aggressive.assert_awaited_once_with(Decimal("20.52"))
+        fee_guard.assert_not_called()
+        self.strategy.buy.assert_not_called()
+        self.assertEqual(self.executor._unwind_phase, "AGGRESSIVE")
+        self.assertEqual(self.executor._early_stop_reason, EarlyStopReason.PROFIT_LOCK)
+
     async def test_aggressive_timeout_waits_for_terminal_cancel_and_recomputes_remaining(self):
         for oid in ("BUY-1", "BUY-2", "BUY-3"):
             self.fill(oid, Decimal("6.84"))
