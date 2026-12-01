@@ -21,6 +21,7 @@ Volg [AGENTS.md](../../AGENTS.md), de [gedeelde instructies](../copilot-instruct
 2. Eén trade: gebruik een bestaand dossier en gekoppelde fills/snapshots. Een periode/cohort: gebruik de Evidence Engine of beschikbare ARBI Analytics-samenvatting; haal daarna alleen afwijkende dossiers op.
 3. Leg datadekking, afrekeningskwaliteit en ontbrekende koppelingen vast. Gebruik dezelfde cutoff en bron voor vergelijkbare totalen. Lees ontbrekende pagina's alleen als de conclusie ze nodig heeft.
 4. Laat all-in resultaat zichtbaar; een aparte technische classificatie is geen fictief resultaat 'zonder bugs'. Geen parameteroptimalisatie op een kleine of gemengde steekproef.
+5. Voor accumulation speed gebruik `tools/analyze_exp003_accumulation.py`: altijd unieke BUY client-order-ID's, eerste-filltijd, partial events, configfingerprint en block-bootstrap per dag/pair. Geen causaliteitsconclusie uit een observationale associatie.
 
 ## Financiële definities
 
