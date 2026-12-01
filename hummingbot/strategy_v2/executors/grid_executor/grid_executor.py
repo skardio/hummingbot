@@ -161,6 +161,7 @@ class GridExecutor(ExecutorBase):
         self.max_open_creation_timestamp = 0
         self.max_close_creation_timestamp = 0
         self._open_fee_in_base = False
+        self._pending_open_order_prices: Dict[str, Tuple[str, Decimal]] = {}
 
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
         self._trailing_peak_pnl_pct: Optional[Decimal] = None
@@ -2776,7 +2777,30 @@ class GridExecutor(ExecutorBase):
         """
         order_candidate = self._get_open_order_candidate(level)
         self.adjust_order_candidates(self.config.connector_name, [order_candidate])
+        quantized_price = self.connectors[self.config.connector_name].quantize_order_price(
+            self.config.trading_pair, order_candidate.price
+        )
+        if isinstance(quantized_price, Decimal):
+            order_candidate.price = quantized_price
         if order_candidate.amount > 0:
+            colliding_order_id = self._colliding_open_buy_order_id(level, order_candidate.price)
+            if colliding_order_id is not None:
+                if not HAS_LOG_THROTTLE or should_log(
+                    f"open_buy_price_collision_{self.config.id}_{order_candidate.price}",
+                    interval_sec=60,
+                ):
+                    self.logger().warning(
+                        f"⏸️ OPEN_BUY_PRICE_COLLISION: {self.config.trading_pair} "
+                        f"level={level.id} deferred | execution_price={order_candidate.price} "
+                        f"is reserved by order={colliding_order_id}"
+                    )
+                self._emit_decision_telemetry(
+                    "BUY_ORDER_PRICE_COLLISION",
+                    reason_code="EXECUTION_PRICE_IN_USE",
+                    order_id=colliding_order_id,
+                    order_state="DEFERRED",
+                )
+                return
             # US-003: Use validated placement to prevent min notional/balance errors
             order_id = self._validated_place_order(
                 connector_name=self.config.connector_name,
@@ -2789,6 +2813,7 @@ class GridExecutor(ExecutorBase):
             )
             if order_id:
                 level.active_open_order = TrackedOrder(order_id=order_id)
+                self._ensure_pending_open_order_prices()[order_id] = (level.id, order_candidate.price)
                 self.max_open_creation_timestamp = self._strategy.current_timestamp
                 self.logger().debug(f"Executor ID: {self.config.id} - Placing open order {order_id}")
                 self._emit_decision_telemetry(
@@ -2801,6 +2826,36 @@ class GridExecutor(ExecutorBase):
                 # US-003: Order failed validation, reset level to allow retry later
                 self.logger().debug(f"Executor ID: {self.config.id} - Open order failed validation, will retry")
                 level.reset_open_order()
+
+    def _ensure_pending_open_order_prices(self) -> Dict[str, Tuple[str, Decimal]]:
+        if "_pending_open_order_prices" not in self.__dict__:
+            self._pending_open_order_prices = {}
+        return self._pending_open_order_prices
+
+    def _colliding_open_buy_order_id(
+        self,
+        level: GridLevel,
+        execution_price: Decimal,
+    ) -> Optional[str]:
+        """Return an active OPEN BUY order that already reserves this execution price."""
+        if self.config.side != TradeType.BUY:
+            return None
+
+        self.update_grid_levels()
+        for other_level in self.grid_levels:
+            if other_level.id == level.id or other_level.active_open_order is None:
+                continue
+            tracked = other_level.active_open_order
+            if tracked.order is not None and tracked.order.is_filled:
+                continue
+            reserved_price = tracked.price
+            if reserved_price is None:
+                reserved_price = self._ensure_pending_open_order_prices().get(
+                    tracked.order_id, (other_level.id, None)
+                )[1]
+            if isinstance(reserved_price, Decimal) and reserved_price == execution_price:
+                return tracked.order_id
+        return None
 
     def adjust_and_place_close_order(self, level: GridLevel):
         order_candidate = self._get_close_order_candidate(level)
@@ -5057,6 +5112,7 @@ class GridExecutor(ExecutorBase):
                     level.active_close_order.order = in_flight_order
             if self._close_order and self._close_order.order_id == order_id:
                 self._close_order.order = in_flight_order
+            self._ensure_pending_open_order_prices().pop(order_id, None)
 
     def process_order_created_event(self, _, market, event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
         """
@@ -5546,6 +5602,7 @@ class GridExecutor(ExecutorBase):
         self._ensure_buy_cap_state()
         # BITGET FIX: Clear cancel retry tracking when order is successfully cancelled
         order_id = event.order_id
+        self._ensure_pending_open_order_prices().pop(order_id, None)
         self._cancel_exhausted_orders().discard(order_id)
         if order_id in self._buy_cap_cancel_requested_ids:
             self._buy_cap_cancel_requested_ids.discard(order_id)
@@ -5676,6 +5733,7 @@ class GridExecutor(ExecutorBase):
 
         # BITGET FIX: Clear cancel retry tracking when order fails (including "order not found" errors)
         order_id = event.order_id
+        self._ensure_pending_open_order_prices().pop(order_id, None)
         self._cancel_exhausted_orders().discard(order_id)
         if order_id in getattr(self, "_aggressive_close_orders", set()):
             # Bounded aggressive close: count rejections and back off before retrying.

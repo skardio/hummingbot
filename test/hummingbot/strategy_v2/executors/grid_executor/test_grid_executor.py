@@ -1723,6 +1723,154 @@ class TestGridExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         self.assertEqual(executor.get_open_orders_to_create(), [])
         self.assertEqual(executor._buy_cap_counts(), (0, 4, 4))
 
+    def _make_collision_executor(self, connector_name="binance"):
+        connector = self.strategy.connectors["binance"]
+        self.strategy.connectors[connector_name] = connector
+        config = GridExecutorConfig(
+            id=f"collision-{connector_name}",
+            timestamp=123,
+            side=TradeType.BUY,
+            connector_name=connector_name,
+            trading_pair="ETH-USDT",
+            start_price=Decimal("100"),
+            end_price=Decimal("120"),
+            total_amount_quote=Decimal("20"),
+            min_spread_between_orders=Decimal("0.01"),
+            min_order_amount_quote=Decimal("9"),
+            max_open_orders=3,
+            max_orders_per_batch=2,
+            max_executed_open_orders=4,
+            limit_price=Decimal("90"),
+            triple_barrier_config=TripleBarrierConfig(
+                take_profit=Decimal("0.01"),
+                stop_loss=Decimal("0.05"),
+            ),
+        )
+        with patch.object(GridExecutor, "get_price", return_value=Decimal("100")):
+            executor = self.get_grid_executor_from_config(config)
+        executor._status = RunnableStatus.RUNNING
+        executor.mid_price = Decimal("100")
+        executor.current_open_quote = Decimal("100")
+        executor.grid_levels[0].price = Decimal("100")
+        executor.grid_levels[1].price = Decimal("120")
+        executor.update_grid_levels()
+        return executor, connector
+
+    @patch.object(GridExecutor, "_fee_aware_close_allowed")
+    async def test_clamped_batch_defers_duplicate_execution_price_without_double_budget(
+        self, fee_guard
+    ):
+        executor, connector = self._make_collision_executor()
+        connector.quantize_order_price.side_effect = lambda pair, price: Decimal(price).quantize(Decimal("0.1"))
+        levels = executor.grid_levels[:2]
+        place = MagicMock(side_effect=["OID-COLLISION-1"])
+        executor._validated_place_order = place
+
+        with patch.object(executor, "update_grid_levels"), \
+                patch.object(executor, "_maybe_refresh_close_quote", new=AsyncMock(return_value=True)), \
+                patch.object(executor, "update_metrics"), \
+                patch.object(executor, "_maybe_sample_post_fill_risk"), \
+                patch.object(executor, "_check_timeout_triggers", return_value=False), \
+                patch.object(executor, "control_triple_barrier", return_value=False), \
+                patch.object(executor, "get_open_orders_to_create", return_value=levels), \
+                patch.object(executor, "get_close_orders_to_create", return_value=[]), \
+                patch.object(executor, "get_open_order_ids_to_cancel", return_value=[]), \
+                patch.object(executor, "_get_buy_cap_order_ids_to_cancel", return_value=[]), \
+                patch.object(executor, "get_close_order_ids_to_cancel", return_value=[]), \
+                patch.object(executor, "_check_zombie_close_orders"):
+            await executor.control_task()
+
+        place.assert_called_once()
+        self.assertEqual(levels[0].active_open_order.order_id, "OID-COLLISION-1")
+        self.assertIsNone(levels[1].active_open_order)
+        self.assertEqual(
+            executor._pending_open_order_prices["OID-COLLISION-1"],
+            (levels[0].id, Decimal("99.9")),
+        )
+        fee_guard.assert_not_called()
+
+    async def test_quantization_only_collision_defers_second_level_for_all_connectors(self):
+        for connector_name in ("bitget", "kraken", "okx"):
+            with self.subTest(connector=connector_name):
+                executor, connector = self._make_collision_executor(connector_name)
+                executor.grid_levels[0].price = Decimal("99.91")
+                executor.grid_levels[1].price = Decimal("99.92")
+                connector.quantize_order_price.side_effect = lambda pair, price: Decimal("99.9")
+                place = MagicMock(side_effect=["OID-QUANTIZED"])
+                executor._validated_place_order = place
+
+                executor.adjust_and_place_open_order(executor.grid_levels[0])
+                executor.adjust_and_place_open_order(executor.grid_levels[1])
+
+                place.assert_called_once()
+                self.assertIsNotNone(executor.grid_levels[0].active_open_order)
+                self.assertIsNone(executor.grid_levels[1].active_open_order)
+
+    async def test_active_partial_or_pending_cancel_order_reserves_price_until_terminal_event(self):
+        for state in (OrderState.PARTIALLY_FILLED, OrderState.PENDING_CANCEL):
+            with self.subTest(state=state):
+                executor, connector = self._make_collision_executor()
+                connector.quantize_order_price.side_effect = lambda pair, price: Decimal("99.9")
+                tracked = TrackedOrder("OID-EXISTING")
+                tracked.order = InFlightOrder(
+                    client_order_id="OID-EXISTING",
+                    exchange_order_id="EOID-EXISTING",
+                    trading_pair=executor.config.trading_pair,
+                    order_type=OrderType.LIMIT,
+                    trade_type=TradeType.BUY,
+                    amount=Decimal("1"),
+                    price=Decimal("99.9"),
+                    creation_timestamp=executor._strategy.current_timestamp,
+                    initial_state=state,
+                )
+                if state == OrderState.PARTIALLY_FILLED:
+                    tracked.order.executed_amount_base = Decimal("0.2")
+                executor.grid_levels[0].active_open_order = tracked
+                place = MagicMock(return_value="OID-AFTER-CANCEL")
+                executor._validated_place_order = place
+
+                executor.adjust_and_place_open_order(executor.grid_levels[1])
+                place.assert_not_called()
+
+                tracked.order.current_state = OrderState.CANCELED
+                executor.process_order_canceled_event(
+                    None, None, OrderCancelledEvent(executor._strategy.current_timestamp, "OID-EXISTING")
+                )
+                executor.adjust_and_place_open_order(executor.grid_levels[1])
+                place.assert_called_once()
+                self.assertEqual(
+                    executor.grid_levels[1].active_open_order.order_id,
+                    "OID-AFTER-CANCEL",
+                )
+
+    async def test_unique_open_prices_keep_normal_placement_and_closing_blocks_new_buys(self):
+        executor, connector = self._make_collision_executor()
+        connector.quantize_order_price.side_effect = lambda pair, price: price
+        executor.mid_price = Decimal("130")
+        executor.current_open_quote = Decimal("130")
+        place = MagicMock(side_effect=["OID-UNIQUE-1", "OID-UNIQUE-2"])
+        executor._validated_place_order = place
+
+        executor.adjust_and_place_open_order(executor.grid_levels[0])
+        executor.adjust_and_place_open_order(executor.grid_levels[1])
+        self.assertEqual(place.call_count, 2)
+
+        executor._status = RunnableStatus.CLOSING
+        executor._unwind_phase = "GRACEFUL"
+        executor._close_order_id = "OID-CLOSE"
+        open_selector = MagicMock(return_value=executor.grid_levels)
+        with patch.object(executor, "update_grid_levels"), \
+                patch.object(executor, "_maybe_refresh_close_quote", new=AsyncMock(return_value=True)), \
+                patch.object(executor, "update_metrics"), \
+                patch.object(executor, "_maybe_sample_post_fill_risk"), \
+                patch.object(executor, "_check_unwind_phase_transition", new=AsyncMock()), \
+                patch.object(executor, "_check_bounded_close_escalation", return_value=False), \
+                patch.object(executor, "get_open_orders_to_create", open_selector):
+            await executor.control_task()
+
+        open_selector.assert_not_called()
+        self.assertEqual(place.call_count, 2)
+
     @patch.object(GridExecutor, "get_in_flight_order")
     @patch.object(GridExecutor, "get_price", return_value=Decimal("110"))
     def test_partial_fills_count_distinct_order_once(self, _, get_in_flight_order_mock):
