@@ -22,6 +22,7 @@ Volg [AGENTS.md](../../AGENTS.md), de [gedeelde instructies](../copilot-instruct
 3. Leg datadekking, afrekeningskwaliteit en ontbrekende koppelingen vast. Gebruik dezelfde cutoff en bron voor vergelijkbare totalen. Lees ontbrekende pagina's alleen als de conclusie ze nodig heeft.
 4. Laat all-in resultaat zichtbaar; een aparte technische classificatie is geen fictief resultaat 'zonder bugs'. Geen parameteroptimalisatie op een kleine of gemengde steekproef.
 5. Voor accumulation speed gebruik `tools/analyze_exp003_accumulation.py`: altijd unieke BUY client-order-ID's, eerste-filltijd, partial events, configfingerprint en block-bootstrap per dag/pair. Geen causaliteitsconclusie uit een observationale associatie.
+6. Voor de vaste EXP-007 20d-breakoutkostentest gebruik `tools/analyze_exp007_breakout_costs.py`; wijzig parameters, pairs of tijdsplits niet, en presenteer dagcandle-uitvoering als proxy in plaats van Level-2-replay.
 
 ## Financiële definities
 
