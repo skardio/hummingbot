@@ -1,0 +1,7 @@
+test_name: pmm_bitget_btc_48h
+exchange: bitget_paper_trade
+trading_pair: BTC-USDT
+paper_quote_balance: 150
+paper_base_value_quote: 150
+target_order_notional_quote: 20
+strategy_config: pmm_bitget_btc_48h.yml
