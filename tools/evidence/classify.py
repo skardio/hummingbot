@@ -75,13 +75,15 @@ class ExecutorFacts:
     sell_quote: Decimal
     buy_fees_quote: Decimal
     sell_fees_quote: Decimal
+    buy_base_fees_base: Decimal
+    buy_base_fees_quote: Decimal
     stored_realized_buy_quote: Optional[Decimal]
     n_regular_orders: int
     n_held_orders: int
 
     @property
     def residual_base(self) -> Decimal:
-        return self.buy_base - self.sell_base
+        return self.buy_base - self.buy_base_fees_base - self.sell_base
 
     @property
     def avg_entry(self) -> Decimal:
@@ -137,6 +139,38 @@ def _sum_orders(orders: Iterable[Mapping[str, Any]], field: str, side: str) -> D
     return total
 
 
+def _buy_base_fees(orders: Iterable[Mapping[str, Any]]) -> tuple[Decimal, Decimal]:
+    """Return Bitget-style BUY fees deducted in base units and their quote value."""
+    fee_base = Decimal(0)
+    fee_quote = Decimal(0)
+    for order in orders:
+        if str(order.get("trade_type")) != BUY:
+            continue
+        trading_pair = str(order.get("trading_pair") or "")
+        if "-" not in trading_pair:
+            continue
+        base_asset = trading_pair.rsplit("-", 1)[0].upper()
+        for raw_fill in (order.get("order_fills") or {}).values():
+            if not isinstance(raw_fill, Mapping):
+                continue
+            fill_price = to_decimal(raw_fill.get("fill_price"))
+            fee = raw_fill.get("fee")
+            if not isinstance(fee, Mapping):
+                continue
+            flat_fees = fee.get("flat_fees") or []
+            if not isinstance(flat_fees, list):
+                continue
+            for flat_fee in flat_fees:
+                if not isinstance(flat_fee, Mapping):
+                    continue
+                if str(flat_fee.get("token") or "").upper() != base_asset:
+                    continue
+                amount = to_decimal(flat_fee.get("amount"))
+                fee_base += amount
+                fee_quote += amount * fill_price
+    return fee_base, fee_quote
+
+
 def extract_facts(custom_info: Mapping[str, Any]) -> ExecutorFacts:
     """Derive accounting facts from an executor's ``custom_info`` mapping.
 
@@ -152,6 +186,7 @@ def extract_facts(custom_info: Mapping[str, Any]) -> ExecutorFacts:
         for order in filled
         if isinstance(order, Mapping) and str(order.get("client_order_id")) not in held_ids
     ]
+    buy_base_fees_base, buy_base_fees_quote = _buy_base_fees(regular)
 
     stored_raw = custom_info.get("realized_buy_size_quote")
     stored = to_decimal(stored_raw) if stored_raw is not None else None
@@ -163,6 +198,8 @@ def extract_facts(custom_info: Mapping[str, Any]) -> ExecutorFacts:
         sell_quote=_sum_orders(regular, "executed_amount_quote", SELL),
         buy_fees_quote=_sum_orders(regular, "cumulative_fee_paid_quote", BUY),
         sell_fees_quote=_sum_orders(regular, "cumulative_fee_paid_quote", SELL),
+        buy_base_fees_base=buy_base_fees_base,
+        buy_base_fees_quote=buy_base_fees_quote,
         stored_realized_buy_quote=stored,
         n_regular_orders=len(regular),
         n_held_orders=len(held_ids),

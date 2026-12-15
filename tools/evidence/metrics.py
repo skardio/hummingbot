@@ -45,6 +45,7 @@ class ExecutorRecord:
     filled_amount_quote: Decimal
     realized_buy_size_quote: Decimal
     realized_sell_size_quote: Decimal
+    buy_base_fees_quote: Decimal
     position_size_quote: Decimal
     classification: Classification
     fingerprint: str
@@ -234,6 +235,7 @@ def compute_metrics(records: Sequence[ExecutorRecord]) -> MetricsBundle:
         "net_pnl": metrics_a.net_pnl,
         "fees": metrics_a.fees,
         "buy_quote": sum((r.realized_buy_size_quote for r in records), ZERO),
+        "buy_base_fees_quote": sum((r.buy_base_fees_quote for r in records), ZERO),
         "sell_quote": sum((r.realized_sell_size_quote for r in records), ZERO),
         "deployed_capital": metrics_a.deployed_capital,
     }

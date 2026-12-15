@@ -47,13 +47,15 @@ def leg_identity_residual(
     buy_quote: Decimal,
     sell_quote: Decimal,
     fees: Decimal,
+    buy_base_fees_quote: Decimal = Decimal(0),
 ) -> Decimal:
-    """Return ``net_pnl - ((sell - buy) - fees)``.
+    """Return the residual after accounting for base-denominated BUY fees.
 
-    Verified empirically on all four populated databases; residuals were below
-    0.6 quote on totals of up to 510.
+    Base-denominated BUY fees reduce both received inventory and, once valued
+    in quote, the net BUY cost used by the executor. They remain part of total
+    fees, so adding their quote value here avoids subtracting them twice.
     """
-    expected = (sell_quote - buy_quote) - fees
+    expected = sell_quote - (buy_quote - buy_base_fees_quote) - fees
     return net_pnl - expected
 
 
@@ -64,8 +66,11 @@ def check_leg_identity(
     fees: Decimal,
     residual_rel: Decimal,
     residual_abs: Decimal,
+    buy_base_fees_quote: Decimal = Decimal(0),
 ) -> Check:
-    residual = leg_identity_residual(net_pnl, buy_quote, sell_quote, fees)
+    residual = leg_identity_residual(
+        net_pnl, buy_quote, sell_quote, fees, buy_base_fees_quote
+    )
     limit = max(residual_rel * abs(net_pnl), residual_abs)
     return Check(
         name="leg_identity",
@@ -166,10 +171,19 @@ def reconcile(
     abc_tolerance: Decimal,
     allow_negative_fees: bool,
     fee_rate_range: Tuple[Decimal, Decimal],
+    buy_base_fees_quote: Decimal = Decimal(0),
 ) -> ReconciliationResult:
     """Run every integrity check. Thresholds come from the policy."""
     checks: List[Check] = [
-        check_leg_identity(net_pnl, buy_quote, sell_quote, fees, residual_rel, residual_abs),
+        check_leg_identity(
+            net_pnl,
+            buy_quote,
+            sell_quote,
+            fees,
+            residual_rel,
+            residual_abs,
+            buy_base_fees_quote,
+        ),
         check_abc_identity(pnl_a, pnl_b, pnl_c, abc_tolerance),
         check_non_negative_fees(fees, allow_negative_fees),
         check_fee_rate(fees, traded_notional, fee_rate_range),

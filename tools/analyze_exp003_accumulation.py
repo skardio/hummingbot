@@ -15,6 +15,7 @@ from statistics import median
 from typing import Any, Mapping, Sequence
 
 from tools.evidence.bootstrap import block_bootstrap_mean
+from tools.evidence.classify import extract_facts
 from tools.evidence.db import (
     SCALE_AMOUNT,
     SCALE_PRICE,
@@ -385,6 +386,13 @@ def _accounting_quality(
     selected = [executor for executor in executors if executor.executor_id in record_ids]
     net_pnl = sum((executor.net_pnl_quote for executor in selected), Decimal())
     fees = sum((executor.cum_fees_quote for executor in selected), Decimal())
+    buy_base_fees_quote = sum(
+        (
+            extract_facts(executor.custom_info).buy_base_fees_quote
+            for executor in selected
+        ),
+        Decimal(),
+    )
     buy_quote = sum(
         (_decimal(executor.custom_info.get("realized_buy_size_quote")) for executor in selected),
         Decimal(),
@@ -393,13 +401,16 @@ def _accounting_quality(
         (_decimal(executor.custom_info.get("realized_sell_size_quote")) for executor in selected),
         Decimal(),
     )
-    residual = leg_identity_residual(net_pnl, buy_quote, sell_quote, fees)
+    residual = leg_identity_residual(
+        net_pnl, buy_quote, sell_quote, fees, buy_base_fees_quote
+    )
     limit = max(residual_rel * abs(net_pnl), residual_abs)
     return {
         "net_pnl": str(net_pnl),
         "buy_quote": str(buy_quote),
         "sell_quote": str(sell_quote),
         "fees": str(fees),
+        "buy_base_fees_quote": str(buy_base_fees_quote),
         "leg_identity_residual": str(residual),
         "leg_identity_limit": str(limit),
         "leg_identity_passed": abs(residual) <= limit,

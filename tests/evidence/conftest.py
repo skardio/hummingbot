@@ -174,6 +174,7 @@ def build_record(
         filled_amount_quote=facts.buy_quote + facts.sell_quote,
         realized_buy_size_quote=realized_buy,
         realized_sell_size_quote=facts.sell_quote,
+        buy_base_fees_quote=facts.buy_base_fees_quote,
         position_size_quote=Decimal(str(info.get("position_size_quote", "0"))),
         classification=classification,
         fingerprint=fingerprint_config(cfg, policy).full,

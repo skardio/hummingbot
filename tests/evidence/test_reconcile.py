@@ -70,6 +70,34 @@ def test_leg_identity_tolerance_scales_with_size():
     assert broken.value == Decimal("6")
 
 
+def test_leg_identity_accounts_for_base_denomated_buy_fee_once():
+    check = check_leg_identity(
+        net_pnl=Decimal("8.8"),
+        buy_quote=Decimal("100"),
+        sell_quote=Decimal("108.9"),
+        fees=Decimal("1.1"),
+        buy_base_fees_quote=Decimal("1"),
+        residual_rel=Decimal("0.005"),
+        residual_abs=Decimal("0.5"),
+    )
+    assert check.passed
+    assert check.value == Decimal("0.0")
+
+
+def test_leg_identity_keeps_quote_fee_semantics_unchanged():
+    check = check_leg_identity(
+        net_pnl=Decimal("9.7"),
+        buy_quote=Decimal("100"),
+        sell_quote=Decimal("110"),
+        fees=Decimal("0.3"),
+        buy_base_fees_quote=Decimal("0"),
+        residual_rel=Decimal("0.005"),
+        residual_abs=Decimal("0.5"),
+    )
+    assert check.passed
+    assert check.value == Decimal("0.0")
+
+
 def test_count_conservation():
     assert check_count_conservation(10, 10).passed
     assert not check_count_conservation(10, 9).passed

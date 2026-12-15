@@ -47,6 +47,79 @@ def test_matched_exact_with_profit(policy):
     assert facts.residual_base == Decimal(0)
 
 
+def test_base_buy_fee_reduces_received_inventory_without_relaxing_reconciliation(policy):
+    info = make_custom_info(
+        [
+            {
+                **make_order("BUY", "10", "100.00", "b1"),
+                "trading_pair": "AAA-USDT",
+                "order_fills": {
+                    "buy-fill": {
+                        "fill_price": "10",
+                        "fee": {
+                            "flat_fees": [{"token": "AAA", "amount": "0.1"}],
+                        },
+                    },
+                },
+            },
+            make_order("SELL", "9.9", "108.90", "s1"),
+        ]
+    )
+    facts, result = run(policy, info)
+    assert facts.buy_base_fees_base == Decimal("0.1")
+    assert facts.buy_base_fees_quote == Decimal("1.0")
+    assert facts.residual_base == Decimal("0.0")
+    assert result.cls == MATCHED_EXACT
+    assert result.exact is True
+
+
+def test_residual_after_base_buy_fee_remains_open_inventory(policy):
+    info = make_custom_info(
+        [
+            {
+                **make_order("BUY", "10", "100.00", "b1"),
+                "trading_pair": "AAA-USDT",
+                "order_fills": {
+                    "buy-fill": {
+                        "fill_price": "10",
+                        "fee": {
+                            "flat_fees": [{"token": "AAA", "amount": "0.1"}],
+                        },
+                    },
+                },
+            },
+            make_order("SELL", "9.8", "107.80", "s1"),
+        ]
+    )
+    facts, result = run(policy, info)
+    assert facts.residual_base == Decimal("0.1")
+    assert result.cls == PARTIAL_OPEN
+    assert result.exact is False
+
+
+def test_oversell_after_base_buy_fee_is_not_reclassified(policy):
+    info = make_custom_info(
+        [
+            {
+                **make_order("BUY", "10", "100.00", "b1"),
+                "trading_pair": "AAA-USDT",
+                "order_fills": {
+                    "buy-fill": {
+                        "fill_price": "10",
+                        "fee": {
+                            "flat_fees": [{"token": "AAA", "amount": "0.1"}],
+                        },
+                    },
+                },
+            },
+            make_order("SELL", "10", "110.00", "s1"),
+        ]
+    )
+    facts, result = run(policy, info)
+    assert facts.residual_base == Decimal("-0.1")
+    assert result.cls == OVERSOLD
+
+
 def test_matched_exact_with_40_percent_loss(policy):
     """Regression: a fully closed losing trade must stay in the strategy view.
 
