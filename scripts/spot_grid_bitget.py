@@ -56,11 +56,14 @@ class BitgetSpotGridStrategy(MultiCoinGridStrategyV2):
     CONFIG_FALLBACK_EXT = ".yaml"
 
     def __init__(self, connectors: Dict[str, ConnectorBase], config=None):
-        # Archive old Bitget logs before this run starts
+        # Only archive live logs after the loaded config proves live mode.
+        # Paper runtimes use an isolated prefix and must never mutate live logs.
         try:
-            archive_bot_logs("bitget")
+            config_data = self.CONFIG_MANAGER_CLASS().load_config(self.CONFIG_NAME)
+            if not config_data.get("paper_trading", False):
+                archive_bot_logs("bitget")
         except Exception:
-            pass  # Never block startup due to log archiving
+            pass  # Missing/invalid config must not trigger log mutation.
         super().__init__(connectors, config)
 
     # Markets are set dynamically, but define default for initialization

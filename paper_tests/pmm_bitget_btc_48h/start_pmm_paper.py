@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import signal
@@ -29,6 +30,13 @@ PING_PONG_VARIANTS = ("enabled", "disabled")
 MAX_PAPER_INSTANCES = 10
 ESTIMATED_RSS_MIB = 320
 MEMORY_RESERVE_MIB = 1024
+GRID_RUNTIME_ROOT = TEST_DIR / "grid_runtime"
+GRID_CONFIG_SOURCE = (
+    REPO_ROOT / "multi_coin_grid_pro" / "spot_bitget" / "config" / "spot_grid_bitget.yaml"
+)
+GRID_BUY_CAPS = (4, 3, 2)
+GRID_ESTIMATED_RSS_MIB = 900
+GRID_MEMORY_RESERVE_MIB = 1024
 
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.append(str(REPO_ROOT / "bin"))
@@ -62,6 +70,22 @@ def read_json(path: Path) -> dict[str, Any]:
         return dict(json.load(stream))
 
 
+def canonical_hash(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def git_sha() -> str:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
 def fetch_json(path: str) -> dict[str, Any]:
     request = Request(f"{BITGET_API}/{path}", headers={"User-Agent": "hummingbot-paper-test"})
     with urlopen(request, timeout=15) as response:
@@ -82,6 +106,18 @@ def runtime_dir(pair: str, ping_pong: str) -> Path:
 
 def strategy_file_name(pair: str, ping_pong: str) -> str:
     return f"{instance_id(pair, ping_pong)}.yml"
+
+
+def grid_instance_id(buy_cap: int) -> str:
+    return f"bitget_grid_cap{buy_cap}_paper"
+
+
+def grid_runtime_dir(buy_cap: int) -> Path:
+    return GRID_RUNTIME_ROOT / grid_instance_id(buy_cap)
+
+
+def grid_config_file(buy_cap: int) -> Path:
+    return grid_runtime_dir(buy_cap) / "conf" / "spot_grid_bitget.yaml"
 
 
 def process_start_ticks(pid: int) -> int:
@@ -128,6 +164,19 @@ def available_memory_mib() -> int:
 
 def database_fill_count(root: Path) -> int:
     database = root / "data" / f"{root.name}.sqlite"
+    if not database.exists():
+        return 0
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    try:
+        return int(connection.execute("SELECT COUNT(*) FROM TradeFill").fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        connection.close()
+
+
+def grid_database_fill_count(root: Path) -> int:
+    database = root / "data" / "spot_grid_bitget.sqlite"
     if not database.exists():
         return 0
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
@@ -388,12 +437,174 @@ def print_summary(summary: dict[str, Any]) -> None:
     print("  Validation complete; no bot process was started by the preflight.")
 
 
+def prepare_grid_runtime(buy_cap: int) -> dict[str, Any]:
+    if buy_cap not in GRID_BUY_CAPS:
+        raise RuntimeError(f"Unsupported grid BUY cap: {buy_cap}.")
+    root = grid_runtime_dir(buy_cap)
+    state = runtime_state(root)
+    if state_process_running(state):
+        raise RuntimeError(f"{root.name} is already running as PID {state['pid']}.")
+    existing_fills = grid_database_fill_count(root)
+    if existing_fills:
+        raise RuntimeError(
+            f"{root.name} already contains {existing_fills} fills; archive that runtime before "
+            "preparing or starting it again."
+        )
+
+    source = load_yaml(GRID_CONFIG_SOURCE)
+    if source.get("connector_name") != "bitget":
+        raise RuntimeError("The production Bitget source must be configured with connector_name=bitget.")
+    config = deepcopy(source)
+    config["paper_trading"] = True
+    config["connector_name"] = "bitget_paper_trade"
+    config["instance_id"] = grid_instance_id(buy_cap)
+    config["total_amount_quote"] = 300
+    config["risk_reference_use_live_balance"] = True
+    config["risk_capital_cap_quote"] = 300
+    config["max_executed_buy_orders_per_executor"] = buy_cap
+    config["telegram"] = {"bot_token": "", "chat_id": ""}
+
+    comparison = deepcopy(config)
+    comparison.pop("max_executed_buy_orders_per_executor")
+    comparison["instance_id"] = "<paper-instance>"
+
+    runtime_conf = root / "conf"
+    for directory in (
+        runtime_conf,
+        runtime_conf / "connectors",
+        runtime_conf / "scripts",
+        runtime_conf / "controllers",
+        runtime_conf / "strategies",
+        root / "data",
+        root / "logs",
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+    explicit_config = runtime_conf / "spot_grid_bitget.yaml"
+    write_yaml(explicit_config, config)
+    write_yaml(
+        runtime_conf / "conf_client.yml",
+        {
+            "rate_limits_share_pct": 5.0,
+            "paper_trade": {
+                "paper_trade_exchanges": ["bitget"],
+                "paper_trade_account_balance": {"USDT": 300.0},
+            },
+            "market_data_collection": {
+                "market_data_collection_enabled": True,
+                "market_data_collection_interval": 30,
+                "market_data_collection_depth": 20,
+            },
+        },
+    )
+    summary = {
+        "instance_id": root.name,
+        "experiment_type": "multi_coin_grid_bitget_buy_cap",
+        "buy_cap": buy_cap,
+        "connector": "bitget_paper_trade",
+        "config_file": str(explicit_config),
+        "config_hash": canonical_hash(config),
+        "comparison_config_hash": canonical_hash(comparison),
+        "git_sha": git_sha(),
+        "paper_quote_balance": 300,
+        "order_size_quote": config["min_order_amount_quote"],
+        "runtime_root": str(root),
+        "prepared_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    write_json(root / "run_manifest.json", summary)
+    return summary
+
+
+async def validate_grid_runtime(summary: dict[str, Any]) -> None:
+    from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger, store_password_verification
+    from hummingbot.client.config.config_helpers import (
+        create_yml_files_legacy,
+        load_client_config_map_from_file,
+        read_system_configs_from_yml,
+    )
+    from hummingbot.client.config.security import Security
+    from hummingbot.client.settings import AllConnectorSettings
+    from multi_coin_grid_pro.spot_bitget.config_manager import SpotGridBitgetConfigManager
+    from multi_coin_grid_pro.spot_bitget.config_schema import SpotGridBitgetConfig
+    from multi_coin_grid_pro.spot_bitget.controller import SpotGridBitgetController
+
+    client_config = load_client_config_map_from_file()
+    secrets_manager = ETHKeyFileSecretManger(PAPER_PASSWORD)
+    if Security.new_password_required():
+        store_password_verification(secrets_manager)
+    if not Security.login(secrets_manager):
+        raise RuntimeError("Unable to unlock the isolated grid paper configuration.")
+    await Security.wait_til_decryption_done()
+    await create_yml_files_legacy()
+    await read_system_configs_from_yml()
+    AllConnectorSettings.initialize_paper_trade_settings(
+        client_config.paper_trade.paper_trade_exchanges
+    )
+
+    config_file = summary["config_file"]
+    os.environ["MULTI_COIN_GRID_CONFIG_FILE"] = config_file
+    manager = SpotGridBitgetConfigManager()
+    if manager.get_config_path() != Path(config_file):
+        raise RuntimeError("Explicit grid config override was not applied.")
+    raw_config = manager.load_config()
+    model = SpotGridBitgetConfig(**raw_config)
+    if not model.paper_trading or model.connector_name != "bitget_paper_trade":
+        raise RuntimeError("Grid paper runtime failed the paper-connector safety check.")
+    if model.max_executed_buy_orders_per_executor != summary["buy_cap"]:
+        raise RuntimeError("Grid paper BUY cap did not reach the controller config model.")
+    if "bitget_paper_trade" not in AllConnectorSettings.get_connector_settings():
+        raise RuntimeError("Bitget paper-trade connector is unavailable.")
+
+    controller = object.__new__(SpotGridBitgetController)
+    controller.config = model
+    effective_cap = controller._executor_open_order_cap(time.time())
+    if effective_cap != summary["buy_cap"]:
+        raise RuntimeError(
+            f"Effective BUY cap {effective_cap} does not match expected {summary['buy_cap']}."
+        )
+    connectors_dir = Path(summary["runtime_root"]) / "conf" / "connectors"
+    if any(connectors_dir.iterdir()):
+        raise RuntimeError("Paper runtime unexpectedly contains connector credential files.")
+
+
+def patch_grid_runtime_paths(root: Path) -> None:
+    patch_hummingbot_paths(root)
+    os.chdir(root)
+
+
+def print_grid_summary(summary: dict[str, Any]) -> None:
+    print("\nBitget multi-coin grid paper preflight")
+    print(f"  Instance: {summary['instance_id']}")
+    print("  Connector: bitget_paper_trade")
+    print(f"  Effective BUY cap: {summary['buy_cap']}")
+    print(f"  Paper balance: {summary['paper_quote_balance']} USDT")
+    print(f"  Order size: {summary['order_size_quote']} USDT per level")
+    print(f"  Config SHA-256: {summary['config_hash']}")
+    print(f"  Comparison SHA-256: {summary['comparison_config_hash']}")
+    print(f"  Git SHA: {summary['git_sha']}")
+    print(f"  Runtime: {summary['runtime_root']}")
+    print("  Validation complete; no bot process was started by the preflight.")
+
+
 async def start_hummingbot(summary: dict[str, Any], headless: bool) -> None:
     from bin.hummingbot_quickstart import quick_start
     from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
 
     args = argparse.Namespace(
         config_file_name=summary["strategy_file"],
+        script_conf=None,
+        config_password=PAPER_PASSWORD,
+        auto_set_permissions=None,
+        headless=headless,
+    )
+    await quick_start(args, ETHKeyFileSecretManger(PAPER_PASSWORD))
+
+
+async def start_grid_hummingbot(headless: bool) -> None:
+    from bin.hummingbot_quickstart import quick_start
+    from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
+
+    args = argparse.Namespace(
+        config_file_name="spot_grid_bitget.py",
         script_conf=None,
         config_password=PAPER_PASSWORD,
         auto_set_permissions=None,
@@ -449,6 +660,156 @@ def start_instance(pair: str, ping_pong: str, headless: bool) -> None:
             asyncio.run(start_hummingbot(summary, headless))
         finally:
             register_stop(root)
+
+
+def grid_running_instances() -> list[tuple[str, dict[str, Any], Path]]:
+    running = []
+    if not GRID_RUNTIME_ROOT.exists():
+        return running
+    for root in sorted(path for path in GRID_RUNTIME_ROOT.iterdir() if path.is_dir()):
+        state = runtime_state(root)
+        if state_process_running(state):
+            running.append((root.name, state, root))
+    return running
+
+
+def check_grid_start_capacity() -> None:
+    running = grid_running_instances()
+    if len(running) >= len(GRID_BUY_CAPS):
+        raise RuntimeError(
+            f"Grid paper capacity reached: {len(running)}/{len(GRID_BUY_CAPS)} instances."
+        )
+    required_mib = (
+        (len(GRID_BUY_CAPS) - len(running)) * GRID_ESTIMATED_RSS_MIB
+        + GRID_MEMORY_RESERVE_MIB
+    )
+    available_mib = available_memory_mib()
+    if available_mib < required_mib:
+        raise RuntimeError(
+            f"Insufficient reserve for another grid paper process: {available_mib} MiB "
+            f"available, {required_mib} MiB required for the remaining grid instances."
+        )
+
+
+def start_grid_instance(buy_cap: int, headless: bool) -> None:
+    root = grid_runtime_dir(buy_cap)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".instance.lock").open("a+", encoding="utf-8") as lock_stream:
+        try:
+            fcntl.flock(lock_stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exception:
+            raise RuntimeError(f"{root.name} is already running or starting.") from exception
+
+        GRID_RUNTIME_ROOT.mkdir(parents=True, exist_ok=True)
+        with (GRID_RUNTIME_ROOT / ".capacity.lock").open(
+            "a+", encoding="utf-8"
+        ) as capacity_stream:
+            fcntl.flock(capacity_stream, fcntl.LOCK_EX)
+            check_grid_start_capacity()
+            summary = prepare_grid_runtime(buy_cap)
+            patch_grid_runtime_paths(root)
+            asyncio.run(validate_grid_runtime(summary))
+            register_start(root)
+
+        print_grid_summary(summary)
+        try:
+            asyncio.run(start_grid_hummingbot(headless))
+        finally:
+            register_stop(root)
+
+
+def dry_run_grid_instance(buy_cap: int) -> None:
+    root = grid_runtime_dir(buy_cap)
+    summary = prepare_grid_runtime(buy_cap)
+    patch_grid_runtime_paths(root)
+    asyncio.run(validate_grid_runtime(summary))
+    print_grid_summary(summary)
+
+
+def grid_telemetry_summary(root: Path) -> dict[str, Any]:
+    database = root / "data" / "trading_decision_telemetry_spot_grid_bitget.db"
+    result = {
+        "configured_caps": [],
+        "max_open": 0,
+        "max_reserved": 0,
+        "max_executed": 0,
+        "events": 0,
+    }
+    if not database.exists():
+        return result
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    try:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='DecisionTelemetryEvent'"
+        ).fetchone()
+        if not table:
+            return result
+        caps = connection.execute(
+            "SELECT DISTINCT configured_cap FROM DecisionTelemetryEvent "
+            "WHERE configured_cap IS NOT NULL ORDER BY configured_cap"
+        ).fetchall()
+        maxima = connection.execute(
+            "SELECT COUNT(*), MAX(open_order_count), MAX(reserved_order_count), "
+            "MAX(executed_order_count) FROM DecisionTelemetryEvent"
+        ).fetchone()
+        result.update(
+            {
+                "configured_caps": [int(row[0]) for row in caps],
+                "events": int(maxima[0] or 0),
+                "max_open": int(maxima[1] or 0),
+                "max_reserved": int(maxima[2] or 0),
+                "max_executed": int(maxima[3] or 0),
+            }
+        )
+    except sqlite3.OperationalError:
+        return result
+    finally:
+        connection.close()
+    return result
+
+
+def status_grid_instance(buy_cap: int) -> None:
+    root = grid_runtime_dir(buy_cap)
+    manifest = read_json(root / "run_manifest.json")
+    if not manifest:
+        print(f"{root.name}: not prepared")
+        return
+    state = runtime_state(root)
+    if state_process_running(state):
+        status = "RUNNING"
+        pid = int(state["pid"])
+        process = f"pid={pid}"
+    else:
+        status = "STOPPED" if state.get("stopped_at") else "PREPARED"
+        process = "-"
+    telemetry = grid_telemetry_summary(root)
+    if telemetry["configured_caps"] and telemetry["configured_caps"] != [buy_cap]:
+        status = f"{status}/CAP_MISMATCH"
+    print(
+        f"{root.name}: {status} connector=bitget_paper_trade cap={buy_cap} "
+        f"configured_caps={telemetry['configured_caps']} events={telemetry['events']} "
+        f"max_open={telemetry['max_open']} max_reserved={telemetry['max_reserved']} "
+        f"max_executed={telemetry['max_executed']} {process}"
+    )
+
+
+def stop_grid_instance(buy_cap: int) -> None:
+    root = grid_runtime_dir(buy_cap)
+    state = runtime_state(root)
+    if not state_process_running(state):
+        raise RuntimeError(f"{root.name} is not running.")
+    pid = int(state["pid"])
+    os.kill(pid, signal.SIGINT)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if not state_process_running(state):
+            register_stop(root)
+            print(f"Stopped {root.name} (PID {pid}).")
+            return
+        time.sleep(0.25)
+    raise RuntimeError(
+        f"PID {pid} did not stop within 30 seconds after SIGINT; no force-kill was attempted."
+    )
 
 
 def dry_run_instance(pair: str, ping_pong: str) -> None:
@@ -539,24 +900,97 @@ def run_all_dry_runs() -> None:
         raise RuntimeError("The conservative capacity estimate does not fit currently available memory.")
 
 
+def selected_grid_caps(args: argparse.Namespace) -> list[int]:
+    if args.all:
+        return list(GRID_BUY_CAPS)
+    if args.buy_cap is None:
+        raise RuntimeError("--buy-cap is required unless --all is used.")
+    return [args.buy_cap]
+
+
+def run_all_grid_dry_runs() -> None:
+    failures = 0
+    for buy_cap in GRID_BUY_CAPS:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "grid-dry-run",
+                "--buy-cap",
+                str(buy_cap),
+            ],
+            cwd=REPO_ROOT,
+            check=False,
+        )
+        failures += completed.returncode != 0
+    if failures:
+        raise RuntimeError(f"{failures} of {len(GRID_BUY_CAPS)} grid dry-runs failed.")
+    available_mib = available_memory_mib()
+    estimated_mib = len(GRID_BUY_CAPS) * GRID_ESTIMATED_RSS_MIB
+    required_mib = estimated_mib + GRID_MEMORY_RESERVE_MIB
+    print(
+        f"\nGrid capacity estimate: {estimated_mib} MiB for 3 processes + "
+        f"{GRID_MEMORY_RESERVE_MIB} MiB reserve = {required_mib} MiB; "
+        f"MemAvailable={available_mib} MiB."
+    )
+    if available_mib < required_mib:
+        raise RuntimeError("The conservative grid capacity estimate does not fit available memory.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Manage isolated Bitget BTC/ETH/SOL/XRP/DOGE PMM paper tests."
+        description="Manage isolated Bitget PMM and multi-coin grid paper tests."
     )
-    parser.add_argument("action", choices=("start", "dry-run", "status", "stop"))
+    parser.add_argument(
+        "action",
+        choices=(
+            "start",
+            "dry-run",
+            "status",
+            "stop",
+            "grid-start",
+            "grid-dry-run",
+            "grid-status",
+            "grid-stop",
+        ),
+    )
     parser.add_argument("--pair", choices=SUPPORTED_PAIRS)
     parser.add_argument("--ping-pong", choices=PING_PONG_VARIANTS)
-    parser.add_argument("--all", action="store_true", help="Select all ten variants for dry-run or status.")
+    parser.add_argument("--buy-cap", type=int, choices=GRID_BUY_CAPS)
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Select all PMM or grid variants for dry-run/status.",
+    )
     parser.add_argument("--headless", action="store_true", help="Start without the Hummingbot UI.")
     args = parser.parse_args()
 
-    if args.all and args.action not in ("dry-run", "status"):
+    if args.all and args.action not in (
+        "dry-run",
+        "status",
+        "grid-dry-run",
+        "grid-status",
+    ):
         parser.error("--all is supported only with dry-run or status.")
     if args.all and args.action == "dry-run":
         run_all_dry_runs()
         return
+    if args.all and args.action == "grid-dry-run":
+        run_all_grid_dry_runs()
+        return
 
     try:
+        if args.action.startswith("grid-"):
+            for buy_cap in selected_grid_caps(args):
+                if args.action == "grid-start":
+                    start_grid_instance(buy_cap, args.headless)
+                elif args.action == "grid-dry-run":
+                    dry_run_grid_instance(buy_cap)
+                elif args.action == "grid-status":
+                    status_grid_instance(buy_cap)
+                else:
+                    stop_grid_instance(buy_cap)
+            return
         for pair, ping_pong in selected_instances(args):
             if args.action == "start":
                 start_instance(pair, ping_pong, args.headless)

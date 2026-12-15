@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,10 +9,12 @@ import pytest
 from hummingbot.connector.exchange.bitget import bitget_constants as CONSTANTS
 from hummingbot.connector.exchange.bitget.bitget_api_order_book_data_source import BitgetAPIOrderBookDataSource
 from multi_coin_grid_pro.controllers.multi_coin_grid_controller import MultiCoinGridController
+from multi_coin_grid_pro.scripts.multi_coin_grid_v2 import MultiCoinGridStrategyV2
 from multi_coin_grid_pro.spot_bitget.config_manager import SpotGridBitgetConfigManager
 from multi_coin_grid_pro.spot_bitget.config_schema import SpotGridBitgetConfig
 from multi_coin_grid_pro.spot_bitget.controller import SpotGridBitgetController
 from multi_coin_grid_pro.utils.dynamic_pair_manager import normalize_bitget_pair
+from scripts.spot_grid_bitget import BitgetSpotGridStrategy
 
 
 def test_bitget_recovery_sampling_starts_after_first_completed_buy():
@@ -50,6 +53,94 @@ def test_controller_hook_scopes_cap_to_new_bitget_usdt_after_activation():
         connector_name="kraken", buy_cap_activation_timestamp_utc="2030-01-01T00:00:00Z"
     )
     assert controller._executor_open_order_cap(activation) is None
+
+    controller.config = SpotGridBitgetConfig(
+        paper_trading=True,
+        connector_name="bitget_paper_trade",
+        buy_cap_activation_timestamp_utc="2030-01-01T00:00:00Z",
+        max_executed_buy_orders_per_executor=3,
+    )
+    assert controller._executor_open_order_cap(activation) == 3
+
+
+def test_config_manager_uses_explicit_file_override(monkeypatch, tmp_path: Path):
+    config_path = tmp_path / "cap3.yaml"
+    config_path.write_text("paper_trading: true\n", encoding="utf-8")
+    monkeypatch.setenv("MULTI_COIN_GRID_CONFIG_FILE", str(config_path))
+
+    manager = SpotGridBitgetConfigManager()
+
+    assert manager.get_config_path() == config_path
+    assert manager.load_config() == {"paper_trading": True}
+
+
+def test_config_manager_rejects_missing_explicit_file(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv(
+        "MULTI_COIN_GRID_CONFIG_FILE",
+        str(tmp_path / "missing.yaml"),
+    )
+
+    with pytest.raises(FileNotFoundError, match="Explicit config override"):
+        SpotGridBitgetConfigManager().load_config()
+
+
+@pytest.mark.parametrize("paper_trading,archive_called", [(False, True), (True, False)])
+def test_log_archiving_requires_proven_live_mode(monkeypatch, paper_trading, archive_called):
+    manager = MagicMock()
+    manager.load_config.return_value = {"paper_trading": paper_trading}
+    monkeypatch.setattr(
+        BitgetSpotGridStrategy,
+        "CONFIG_MANAGER_CLASS",
+        MagicMock(return_value=manager),
+    )
+    archive = MagicMock()
+    monkeypatch.setattr("scripts.spot_grid_bitget.archive_bot_logs", archive)
+    parent_init = MagicMock()
+    monkeypatch.setattr(MultiCoinGridStrategyV2, "__init__", parent_init)
+
+    BitgetSpotGridStrategy({}, MagicMock())
+
+    assert archive.called is archive_called
+    parent_init.assert_called_once()
+
+
+def test_base_grid_script_does_not_archive_kraken_logs_for_bitget_subclass(monkeypatch):
+    manager = MagicMock()
+    manager.load_config.return_value = {"paper_trading": False}
+    monkeypatch.setattr(
+        BitgetSpotGridStrategy,
+        "_get_config_manager_instance",
+        MagicMock(return_value=manager),
+    )
+    archive = MagicMock()
+    monkeypatch.setattr("multi_coin_grid_pro.scripts.multi_coin_grid_v2.archive_bot_logs", archive)
+    strategy = SimpleNamespace(
+        CONFIG_NAME=BitgetSpotGridStrategy.CONFIG_NAME,
+        _get_config_manager_instance=MagicMock(return_value=manager),
+    )
+
+    MultiCoinGridStrategyV2._archive_owned_logs_if_live(strategy)
+
+    archive.assert_not_called()
+    manager.load_config.assert_not_called()
+
+
+@pytest.mark.parametrize("paper_trading,archive_called", [(False, True), (True, False)])
+def test_base_grid_script_preserves_only_proven_kraken_live_archiving(
+    monkeypatch, paper_trading, archive_called
+):
+    manager = MagicMock()
+    manager.load_config.return_value = {"paper_trading": paper_trading}
+    strategy = SimpleNamespace(
+        CONFIG_NAME=MultiCoinGridStrategyV2.CONFIG_NAME,
+        _get_config_manager_instance=MagicMock(return_value=manager),
+    )
+    archive = MagicMock()
+    monkeypatch.setattr("multi_coin_grid_pro.scripts.multi_coin_grid_v2.archive_bot_logs", archive)
+
+    MultiCoinGridStrategyV2._archive_owned_logs_if_live(strategy)
+
+    assert archive.called is archive_called
 
 
 @pytest.mark.parametrize("pair,allowed", [("rSPY-USDT", False), ("BTC-USDT", True), ("rV2-USDT", True)])

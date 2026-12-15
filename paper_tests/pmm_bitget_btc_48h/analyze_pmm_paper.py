@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -10,9 +11,13 @@ from typing import Any
 from urllib.request import Request, urlopen
 
 TEST_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TEST_DIR.parents[1]
 RUNTIME_ROOT = TEST_DIR / "runtime"
+GRID_RUNTIME_ROOT = TEST_DIR / "grid_runtime"
 BITGET_API = "https://api.bitget.com/api/v2/spot/market/tickers"
 SCALE = Decimal("100000000")
+
+sys.path.insert(0, str(REPO_ROOT))
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -194,9 +199,128 @@ def print_report(rows: list[dict[str, Any]]) -> None:
     )
 
 
+def grid_measurement_window() -> tuple[float, float, list[Path]]:
+    roots = []
+    starts = []
+    ends = []
+    if not GRID_RUNTIME_ROOT.exists():
+        raise RuntimeError("No isolated grid paper runtimes found.")
+    now = time.time()
+    for root in sorted(path for path in GRID_RUNTIME_ROOT.iterdir() if path.is_dir()):
+        manifest_path = root / "run_manifest.json"
+        state_path = root / "run_state.json"
+        if not manifest_path.exists() or not state_path.exists():
+            continue
+        manifest = read_json(manifest_path)
+        state = read_json(state_path)
+        started_at = manifest.get("started_at")
+        if started_at is None:
+            continue
+        roots.append(root)
+        starts.append(float(started_at))
+        ends.append(float(state.get("stopped_at") or now))
+    if len(roots) != 3:
+        raise RuntimeError(f"Expected 3 started grid paper instances, found {len(roots)}.")
+    start = max(starts)
+    end = min(ends)
+    if end <= start:
+        raise RuntimeError("The three grid instances have no shared UTC measurement window.")
+    return start, end, roots
+
+
+def analyze_grid(root: Path, period_start: float, period_end: float) -> dict[str, Any]:
+    from tools.analyze_exp003_accumulation import build_report
+    from tools.evidence.pipeline import run_evidence
+    from tools.evidence.policy import DEFAULT_POLICY_PATH, load_policy
+
+    manifest = read_json(root / "run_manifest.json")
+    database = root / "data" / "spot_grid_bitget.sqlite"
+    if not database.exists():
+        raise RuntimeError(f"Missing trade database for {root.name}.")
+    start = int(period_start)
+    end = int(period_end)
+    policy = load_policy(DEFAULT_POLICY_PATH)
+    evidence = run_evidence(
+        database,
+        policy,
+        controller_id="spot_grid_bitget",
+        quote="USDT",
+        period_start=start,
+        period_end=end,
+    )
+    accumulation = build_report(
+        str(database),
+        controller_id="spot_grid_bitget",
+        period_start=start,
+        period_end=end,
+        latest_executors=None,
+        fingerprint=None,
+        min_unique_buys=1,
+        horizons=(5, 15, 30, 60, 120, 300),
+        n_resamples=1000,
+        confidence=0.95,
+        seed=20261215,
+    )
+    view = evidence.metrics.views["A"]
+    buy_counts = {
+        count: sum(
+            record["unique_buy_order_count"] == count
+            for record in accumulation["executors"]
+        )
+        for count in (2, 3, 4)
+    }
+    return {
+        "instance": root.name,
+        "cap": int(manifest["buy_cap"]),
+        "config_hash": manifest["config_hash"],
+        "git_sha": manifest["git_sha"],
+        "closed": view.n,
+        "win_rate": view.win_rate,
+        "net_pnl": view.net_pnl,
+        "fees": view.fees,
+        "buy_counts": buy_counts,
+        "evidence_gate": evidence.verdict.gate,
+        "evidence_reason": evidence.verdict.reason_code,
+    }
+
+
+def print_grid_report(rows: list[dict[str, Any]], start: float, end: float) -> None:
+    from datetime import datetime, timezone
+
+    start_utc = datetime.fromtimestamp(start, timezone.utc).isoformat()
+    end_utc = datetime.fromtimestamp(end, timezone.utc).isoformat()
+    print(f"Shared UTC window: {start_utc} through {end_utc}")
+    print("CAP | CLOSED | WINRATE | NET USDT | FEES USDT | BUY2/3/4 | EVIDENCE | CONFIG")
+    for row in sorted(rows, key=lambda item: item["cap"], reverse=True):
+        win_rate = row["win_rate"]
+        win_text = "-" if win_rate is None else f"{win_rate:.1%}"
+        counts = row["buy_counts"]
+        print(
+            f"{row['cap']:>3} | {row['closed']:>6} | {win_text:>7} | "
+            f"{row['net_pnl']:>8.4f} | {row['fees']:>9.4f} | "
+            f"{counts[2]}/{counts[3]}/{counts[4]:>3} | "
+            f"{row['evidence_gate']}/{row['evidence_reason']} | "
+            f"{row['config_hash'][:12]} @{row['git_sha'][:8]}"
+        )
+    print(
+        "\nAll rows use the same overlapping UTC window, the existing Evidence Engine, "
+        "and EXP-003 unique BUY client-order IDs."
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Read-only comparison of PMM paper-test instances.")
-    parser.parse_args()
+    parser = argparse.ArgumentParser(description="Read-only comparison of paper-test instances.")
+    parser.add_argument(
+        "--grid",
+        action="store_true",
+        help="Analyze isolated Bitget grid cap 4/3/2 instances instead of PMM instances.",
+    )
+    args = parser.parse_args()
+    if args.grid:
+        start, end, roots = grid_measurement_window()
+        rows = [analyze_grid(root, start, end) for root in roots]
+        print_grid_report(rows, start, end)
+        return
 
     prices = current_prices()
     rows = []

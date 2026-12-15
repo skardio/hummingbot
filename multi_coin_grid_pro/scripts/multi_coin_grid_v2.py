@@ -93,11 +93,7 @@ class MultiCoinGridStrategyV2(StrategyV2Base):
         super().__init__(connectors, config)
         self.config = config
 
-        # Archive old logs from the previous run before writing new ones
-        try:
-            archive_bot_logs("kraken_eur")
-        except Exception:
-            pass  # Never block startup due to log archiving
+        self._archive_owned_logs_if_live()
 
         # Configure logging levels
         import logging
@@ -168,6 +164,18 @@ class MultiCoinGridStrategyV2(StrategyV2Base):
         self.logger().info("=" * 70)
         self.logger().info("  MULTI-COIN GRID STRATEGY V2.0 INITIALIZED")
         self.logger().info("=" * 70)
+
+    def _archive_owned_logs_if_live(self) -> None:
+        """Archive only this base strategy's live logs, never a derived bot's."""
+        if self.CONFIG_NAME != MultiCoinGridStrategyV2.CONFIG_NAME:
+            return
+        try:
+            config_manager = self._get_config_manager_instance()
+            config_data = config_manager.load_config(self.CONFIG_NAME)
+            if not config_data.get("paper_trading", False):
+                archive_bot_logs("kraken_eur")
+        except Exception:
+            pass  # Missing/invalid config must not trigger log mutation.
 
     def initialize_controllers(self):
         """

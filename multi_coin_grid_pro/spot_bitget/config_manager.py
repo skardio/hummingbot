@@ -3,6 +3,7 @@ Configuration manager for Bitget SPOT grid strategy.
 Handles loading/saving YAML configs with environment support (dev/test/prod).
 """
 
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -38,6 +39,13 @@ class SpotGridBitgetConfigManager(BaseConfigManager):
         Returns:
             Path to config file
         """
+        override = os.getenv("MULTI_COIN_GRID_CONFIG_FILE")
+        if override:
+            config_path = Path(override).expanduser()
+            if not config_path.is_file():
+                raise FileNotFoundError(f"Explicit config override not found: {config_path}")
+            return config_path
+
         if environment is None:
             environment = self.get_environment()
 

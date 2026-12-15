@@ -84,7 +84,8 @@ class SpotGridBitgetController(MultiCoinGridController):
 
     def _executor_open_order_cap(self, timestamp: float):
         """Enable only for newly-created Bitget Spot USDT executors after activation."""
-        if (self.config.connector_name == "bitget"
+        connector_name = self.config.connector_name.removesuffix("_paper_trade")
+        if (connector_name == "bitget"
                 and self.config.quote_asset == "USDT"
                 and self.config.buy_cap_is_active(timestamp)):
             return self.config.max_executed_buy_orders_per_executor
