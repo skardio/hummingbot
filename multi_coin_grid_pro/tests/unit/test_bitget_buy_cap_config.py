@@ -162,14 +162,15 @@ def test_live_entry_and_grid_factory_block_only_v3_pairs(pair, allowed):
         controller.logger().warning.assert_called_once()
 
 
-def test_unknown_order_book_source_blocks_live_entry_but_not_paper():
+def test_unknown_order_book_source_blocks_live_and_paper_entry():
     controller = object.__new__(SpotGridBitgetController)
     controller.config = SpotGridBitgetConfig(paper_trading=False)
     controller.connector = SimpleNamespace(order_book_tracker=None)
     controller.logger = MagicMock(return_value=MagicMock())
     assert not controller._entry_market_supported("BTC-USDT")
     controller.config.paper_trading = True
-    assert controller._entry_market_supported("BTC-USDT")
+    controller.config.connector_name = "bitget_paper_trade"
+    assert not controller._entry_market_supported("BTC-USDT")
 
 
 @pytest.mark.asyncio
@@ -190,17 +191,42 @@ async def test_paper_symbol_map_uses_underlying_bitget_connector():
     assert await controller._connector_symbol_map() == symbol_map
 
 
+@pytest.mark.parametrize("paper", [False, True])
+def test_bitget_entry_uses_same_route_source_for_live_and_paper(paper):
+    controller = object.__new__(SpotGridBitgetController)
+    controller.config = SpotGridBitgetConfig(
+        paper_trading=paper,
+        connector_name="bitget_paper_trade" if paper else "bitget",
+    )
+    source = object.__new__(BitgetAPIOrderBookDataSource)
+    source._v3_pairs = {"rSPY-USDT"}
+    source._v2_pairs = {"BTC-USDT"}
+    controller.connector = SimpleNamespace(
+        order_book_tracker=SimpleNamespace(_data_source=source)
+    )
+    controller.logger = MagicMock(return_value=MagicMock())
+
+    assert controller._live_bitget_order_book_source() is source
+    assert controller._entry_market_supported("BTC-USDT") is True
+    assert controller._entry_market_supported("rSPY-USDT") is False
+    assert controller._monitoring_market_supported("BTC-USDT") is True
+    assert controller._monitoring_route_rejected("rSPY-USDT") is True
+
+
 @pytest.mark.parametrize("paper,source_kind,pair,expected", [
     (False, "bitget", "rSPY-USDT", False),
     (False, "bitget", "BTC-USDT", True),
     (False, "bitget", "NEW-USDT", False),  # unproven route is not admitted live
-    (True, "bitget", "rSPY-USDT", True),
-    (True, "bitget", "NEW-USDT", True),
+    (True, "bitget", "rSPY-USDT", False),
+    (True, "bitget", "NEW-USDT", False),
     (False, "unknown", "rSPY-USDT", True),
 ])
 def test_monitoring_pool_admits_only_proven_v2_routes_live(paper, source_kind, pair, expected):
     controller = object.__new__(SpotGridBitgetController)
-    controller.config = SpotGridBitgetConfig(paper_trading=paper)
+    controller.config = SpotGridBitgetConfig(
+        paper_trading=paper,
+        connector_name="bitget_paper_trade" if paper else "bitget",
+    )
     source = route_source(v3={"rSPY-USDT"}, v2={"BTC-USDT"})
     tracker = SimpleNamespace(_data_source=source) if source_kind == "bitget" else None
     controller.connector = SimpleNamespace(order_book_tracker=tracker)
@@ -254,6 +280,16 @@ async def test_v3_only_top30_is_classified_before_admission_and_normals_fill_poo
 
 
 @pytest.mark.asyncio
+async def test_paper_monitoring_pool_applies_live_route_classification():
+    source = route_source()
+    controller = pool_controller(source, max_coins=3, paper=True)
+    controller.config.connector_name = "bitget_paper_trade"
+
+    assert await build_pool(controller, TOP30_V3 + NORMALS) == NORMALS[:3]
+    assert len(source._v3_pairs) == len(TOP30_V3)
+
+
+@pytest.mark.asyncio
 async def test_known_routes_are_not_probed_again_and_higher_ranked_unknown_is_checked():
     source = route_source(v3=TOP30_V3, v2=NORMALS)
     controller = pool_controller(source)
@@ -294,11 +330,12 @@ async def test_probe_budget_bounds_requests_per_pool_build():
 
 
 @pytest.mark.asyncio
-async def test_paper_mode_does_not_probe_and_keeps_existing_pool_behaviour():
+async def test_paper_mode_probes_and_applies_same_pool_route_rules_as_live():
     source = route_source()
     controller = pool_controller(source, paper=True)
-    assert await build_pool(controller, TOP30_V3 + NORMALS) == TOP30_V3[:3]
-    source._request_order_book_snapshot.assert_not_awaited()
+    controller.config.connector_name = "bitget_paper_trade"
+    assert await build_pool(controller, TOP30_V3 + NORMALS) == NORMALS[:3]
+    assert source._request_order_book_snapshot.await_count == len(TOP30_V3) + 3
 
 
 def blacklisted_pool_controller(source, blacklist, max_coins=3):

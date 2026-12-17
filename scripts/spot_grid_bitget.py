@@ -87,6 +87,7 @@ class BitgetSpotGridStrategy(MultiCoinGridStrategyV2):
         connector_name = "bitget"
         quote_asset = "USDT"
         paper_trading = False
+        yaml_config = {}
 
         # Try to load config to check for paper trading
         try:
@@ -109,10 +110,13 @@ class BitgetSpotGridStrategy(MultiCoinGridStrategyV2):
 
         # For paper trading: pass common trading pairs so order books are initialized
         if paper_trading:
-            common_usdt_pairs = {
-                "BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "DOGE-USDT",
-            }
-            cls.markets = {connector_name: common_usdt_pairs}
+            market_regime = yaml_config.get("market_regime", {})
+            seed_pair = market_regime.get("btc_symbol") if isinstance(market_regime, dict) else None
+            if not seed_pair:
+                raise ValueError(
+                    "Bitget paper trading requires market_regime.btc_symbol as the bootstrap pair"
+                )
+            cls.markets = {connector_name: {seed_pair}}
         else:
             # Live trading: only pass quote asset (connector will discover pairs dynamically)
             cls.markets = {connector_name: {quote_asset}}

@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from hummingbot.client.config.client_config_map import ClientConfigMap
 from hummingbot.client.config.config_helpers import ClientConfigAdapter
 from hummingbot.core.trading_core import StrategyType, TradingCore
@@ -29,6 +31,13 @@ def _prepare_all(monkeypatch, tmp_path: Path):
         (buy_cap, launcher.prepare_grid_runtime(buy_cap))
         for buy_cap in launcher.GRID_BUY_CAPS
     ]
+
+
+def _run_async(coro):
+    try:
+        return asyncio.run(coro)
+    finally:
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 def test_grid_paper_variants_only_differ_by_cap_and_isolation(monkeypatch, tmp_path: Path):
@@ -107,14 +116,12 @@ def test_grid_strategy_initialization_selects_paper_connector(monkeypatch, tmp_p
     strategy_class, _ = trading_core.load_script_class("spot_grid_bitget")
 
     with patch.object(strategy_class, "__init__", MagicMock(return_value=None)):
-        asyncio.run(trading_core._initialize_script_strategy())
+        _run_async(trading_core._initialize_script_strategy())
 
     initialized_markets = trading_core.initialize_markets.await_args.args[0]
     assert initialized_markets
     assert {connector for connector, _ in initialized_markets} == {"bitget_paper_trade"}
-    assert set(initialized_markets[0][1]) == {
-        "BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "DOGE-USDT"
-    }
+    assert set(initialized_markets[0][1]) == {"BTC-USDT"}
 
 
 def test_failed_grid_strategy_start_does_not_open_measurement_window(monkeypatch, tmp_path: Path):
@@ -135,7 +142,7 @@ def test_failed_grid_strategy_start_does_not_open_measurement_window(monkeypatch
     HummingbotApplication._main_app = None
 
     try:
-        asyncio.run(launcher.start_grid_hummingbot(True, root, 2))
+        _run_async(launcher.start_grid_hummingbot(True, root, 2))
     except SystemExit:
         pass
     else:
@@ -178,8 +185,21 @@ def test_bitget_paper_seed_pairs_are_current_and_bounded(monkeypatch, tmp_path):
     monkeypatch.setenv("MULTI_COIN_GRID_CONFIG_FILE", str(config_path))
     BitgetSpotGridStrategy.init_markets()
 
-    expected = {"BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "DOGE-USDT"}
+    expected = {"BTC-USDT"}
     assert set(BitgetSpotGridStrategy.markets["bitget_paper_trade"]) == expected
+
+
+def test_bitget_paper_bootstrap_requires_configured_live_symbol(monkeypatch, tmp_path):
+    raw = launcher.load_yaml(launcher.GRID_CONFIG_SOURCE)
+    raw["paper_trading"] = True
+    raw["connector_name"] = "bitget_paper_trade"
+    raw["market_regime"].pop("btc_symbol")
+    config_path = tmp_path / "paper-no-seed.yaml"
+    launcher.write_yaml(config_path, raw)
+    monkeypatch.setenv("MULTI_COIN_GRID_CONFIG_FILE", str(config_path))
+
+    with pytest.raises(ValueError, match="market_regime.btc_symbol"):
+        BitgetSpotGridStrategy.init_markets()
 
 
 def test_grid_operational_proof_requires_books_provider_tick_and_cap():
@@ -203,6 +223,7 @@ def test_grid_operational_proof_requires_books_provider_tick_and_cap():
         _last_control_task_timestamp=123.0,
         _last_processed_data_timestamp=123.0,
         _executor_open_order_cap=lambda timestamp: 2,
+        _live_bitget_order_book_source=lambda: None,
     )
     provider = SimpleNamespace(ready=True, time=lambda: 100.0)
     strategy = SimpleNamespace(
@@ -225,3 +246,30 @@ def test_grid_operational_proof_requires_books_provider_tick_and_cap():
 
     controller._last_processed_data_timestamp = 0
     assert launcher.grid_operational_proof(application, 2) is None
+
+
+def test_grid_readiness_reports_monitored_live_route_admission():
+    source = SimpleNamespace(
+        order_book_route=lambda pair: "v2"
+    )
+    controller = SimpleNamespace(
+        config=SimpleNamespace(controller_name="spot_grid_bitget"),
+        status="RUNNING",
+        terminated=SimpleNamespace(is_set=lambda: False),
+        executors_update_event=SimpleNamespace(is_set=lambda: True),
+        monitored_coins=["BTC-USDT", "NEAR-USDT"],
+        _live_bitget_order_book_source=lambda: source,
+    )
+    connector = type("PaperTradeExchange", (), {})()
+    strategy = SimpleNamespace(
+        connectors={"bitget_paper_trade": connector},
+        controllers={"spot_grid_bitget": controller},
+    )
+    application = SimpleNamespace(trading_core=SimpleNamespace(strategy=strategy))
+
+    snapshot = launcher.grid_readiness_snapshot(application)
+
+    assert snapshot["controllers"][0]["monitored_pair_routes"] == {
+        "BTC-USDT": "v2",
+        "NEAR-USDT": "v2",
+    }

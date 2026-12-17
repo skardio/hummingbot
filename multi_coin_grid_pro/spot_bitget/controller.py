@@ -113,7 +113,7 @@ class SpotGridBitgetController(MultiCoinGridController):
         return await connector.trading_pair_symbol_map()
 
     def _entry_market_supported(self, symbol: str) -> bool:
-        if self.config.paper_trading or self.config.connector_name != "bitget":
+        if self.config.connector_name.removesuffix("_paper_trade") != "bitget":
             return True
         tracker = getattr(self.connector, 'order_book_tracker', None)
         source = getattr(tracker, '_data_source', None)
@@ -130,7 +130,7 @@ class SpotGridBitgetController(MultiCoinGridController):
         return False
 
     def _live_bitget_order_book_source(self) -> Optional[BitgetAPIOrderBookDataSource]:
-        if self.config.paper_trading or self.config.connector_name != "bitget":
+        if self.config.connector_name.removesuffix("_paper_trade") != "bitget":
             return None
         tracker = getattr(self.connector, 'order_book_tracker', None)
         source = getattr(tracker, '_data_source', None)

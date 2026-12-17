@@ -649,6 +649,16 @@ def grid_readiness_snapshot(application: Any) -> dict[str, Any]:
                 "monitored_coins": len(
                     getattr(controller, "monitored_coins", [])
                 ),
+                "monitored_pairs": sorted(
+                    getattr(controller, "monitored_coins", [])
+                ),
+                "monitored_pair_routes": {
+                    pair: (
+                        controller._live_bitget_order_book_source().order_book_route(pair)
+                        if controller._live_bitget_order_book_source() is not None else None
+                    )
+                    for pair in getattr(controller, "monitored_coins", [])
+                },
                 "kill_switch_logged": bool(
                     getattr(controller, "_kill_switch_logged", False)
                 ),
