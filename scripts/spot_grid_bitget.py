@@ -110,10 +110,7 @@ class BitgetSpotGridStrategy(MultiCoinGridStrategyV2):
         # For paper trading: pass common trading pairs so order books are initialized
         if paper_trading:
             common_usdt_pairs = {
-                "BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "ADA-USDT",
-                "DOT-USDT", "AVAX-USDT", "LINK-USDT", "MATIC-USDT", "UNI-USDT",
-                "ATOM-USDT", "LTC-USDT", "BCH-USDT", "NEAR-USDT", "APT-USDT",
-                "ARB-USDT", "OP-USDT", "SUI-USDT", "ALGO-USDT", "FIL-USDT",
+                "BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "DOGE-USDT",
             }
             cls.markets = {connector_name: common_usdt_pairs}
         else:

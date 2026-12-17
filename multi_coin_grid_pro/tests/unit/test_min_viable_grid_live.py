@@ -102,10 +102,15 @@ def test_illiquid_headroom_is_rejected_at_selection_and_would_be_one_order_in_th
     assert len(_executor(str(headroom))[1]) == 1
 
 
-def test_buy_cap_is_passed_unchanged_and_binds_on_a_funded_grid():
+@pytest.mark.parametrize("connector_name", ["bitget", "bitget_paper_trade"])
+def test_buy_cap_is_passed_unchanged_and_binds_on_a_funded_grid(connector_name):
     activation = datetime(2026, 11, 7, 13, 40, tzinfo=timezone.utc).timestamp()
     controller = object.__new__(SpotGridBitgetController)
-    controller.config = SpotGridBitgetConfig(buy_cap_activation_timestamp_utc="2026-11-07T13:40:00+00:00")
+    controller.config = SpotGridBitgetConfig(
+        connector_name=connector_name,
+        paper_trading=connector_name.endswith("_paper_trade"),
+        buy_cap_activation_timestamp_utc="2026-11-07T13:40:00+00:00",
+    )
     cap = controller._executor_open_order_cap(activation)
     assert cap == 4
     executor, levels = _executor("65", open_order_cap=cap)

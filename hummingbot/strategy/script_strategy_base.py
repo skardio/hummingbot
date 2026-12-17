@@ -7,6 +7,7 @@ import pandas as pd
 from pydantic import BaseModel
 
 from hummingbot.connector.connector_base import ConnectorBase
+from hummingbot.connector.exchange.paper_trade.paper_trade_exchange import PaperTradeExchange
 from hummingbot.connector.utils import split_hb_trading_pair
 from hummingbot.core.data_type.limit_order import LimitOrder
 from hummingbot.core.event.events import OrderType, PositionAction
@@ -55,6 +56,7 @@ class ScriptStrategyBase(StrategyPyBase):
         super().__init__()
         self.connectors: Dict[str, ConnectorBase] = connectors
         self.ready_to_trade: bool = False
+        self._last_on_tick_timestamp: float = 0
         self.add_markets(list(connectors.values()))
         self.config = config
 
@@ -66,15 +68,9 @@ class ScriptStrategyBase(StrategyPyBase):
         :param timestamp: current tick timestamp
         """
         if not self.ready_to_trade:
-            # FIXED: Use trading_pair_symbol_map_ready() instead of .ready
-            # .ready waits for ALL order books, which can take 1-2 minutes
-            # trading_pair_symbol_map_ready() only waits for essential data (1-2 seconds)
-            self.ready_to_trade = all(
-                ex.trading_pair_symbol_map_ready() if hasattr(ex, 'trading_pair_symbol_map_ready') else ex.ready
-                for ex in self.connectors.values()
-            )
+            self.ready_to_trade = all(self._connector_ready(ex) for ex in self.connectors.values())
             if not self.ready_to_trade:
-                for con in [c for c in self.connectors.values() if not (c.trading_pair_symbol_map_ready() if hasattr(c, 'trading_pair_symbol_map_ready') else c.ready)]:
+                for con in [c for c in self.connectors.values() if not self._connector_ready(c)]:
                     # Debug: log detailed ready status
                     status_parts = []
                     if hasattr(con, '_trading_required'):
@@ -87,7 +83,17 @@ class ScriptStrategyBase(StrategyPyBase):
                     self.logger().warning(f"{con.name} is not ready. Please wait... ({status_str})")
                 return
         else:
+            self._last_on_tick_timestamp = timestamp
             self.on_tick()
+
+    @staticmethod
+    def _connector_ready(connector: ConnectorBase) -> bool:
+        """Use full readiness for paper connectors; live connectors retain fast symbol-map readiness."""
+        if isinstance(connector, PaperTradeExchange):
+            return bool(connector.ready)
+        if hasattr(connector, "trading_pair_symbol_map_ready"):
+            return bool(connector.trading_pair_symbol_map_ready())
+        return bool(connector.ready)
 
     def on_tick(self):
         """

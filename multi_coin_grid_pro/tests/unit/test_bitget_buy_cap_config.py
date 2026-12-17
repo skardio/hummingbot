@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from bidict import bidict
 
 from hummingbot.connector.exchange.bitget import bitget_constants as CONSTANTS
 from hummingbot.connector.exchange.bitget.bitget_api_order_book_data_source import BitgetAPIOrderBookDataSource
@@ -169,6 +170,24 @@ def test_unknown_order_book_source_blocks_live_entry_but_not_paper():
     assert not controller._entry_market_supported("BTC-USDT")
     controller.config.paper_trading = True
     assert controller._entry_market_supported("BTC-USDT")
+
+
+@pytest.mark.asyncio
+async def test_paper_symbol_map_uses_underlying_bitget_connector():
+    symbol_map = bidict({"BTCUSDT": "BTC-USDT"})
+    base_connector = MagicMock()
+    base_connector.trading_pair_symbol_map_ready.return_value = True
+    base_connector.trading_pair_symbol_map = AsyncMock(return_value=symbol_map)
+    controller = object.__new__(SpotGridBitgetController)
+    controller.config = SpotGridBitgetConfig(paper_trading=True)
+    controller.connector = SimpleNamespace(
+        order_book_tracker=SimpleNamespace(
+            data_source=SimpleNamespace(_connector=base_connector)
+        )
+    )
+
+    assert controller._connector_symbol_map_ready() is True
+    assert await controller._connector_symbol_map() == symbol_map
 
 
 @pytest.mark.parametrize("paper,source_kind,pair,expected", [

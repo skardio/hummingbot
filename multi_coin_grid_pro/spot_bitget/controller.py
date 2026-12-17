@@ -91,6 +91,27 @@ class SpotGridBitgetController(MultiCoinGridController):
             return self.config.max_executed_buy_orders_per_executor
         return None
 
+    def _paper_base_connector(self):
+        if not self.config.paper_trading:
+            return self.connector
+        tracker = getattr(self.connector, "order_book_tracker", None)
+        data_source = getattr(tracker, "data_source", None)
+        return getattr(data_source, "_connector", None)
+
+    def _connector_symbol_map_ready(self) -> bool:
+        if not self.config.paper_trading:
+            return super()._connector_symbol_map_ready()
+        connector = self._paper_base_connector()
+        return bool(connector and connector.trading_pair_symbol_map_ready())
+
+    async def _connector_symbol_map(self):
+        if not self.config.paper_trading:
+            return await super()._connector_symbol_map()
+        connector = self._paper_base_connector()
+        if connector is None:
+            return None
+        return await connector.trading_pair_symbol_map()
+
     def _entry_market_supported(self, symbol: str) -> bool:
         if self.config.paper_trading or self.config.connector_name != "bitget":
             return True

@@ -1737,6 +1737,12 @@ class MultiCoinGridController(ControllerBase):
             )
             return {}
 
+    def _connector_symbol_map_ready(self) -> bool:
+        return self.connector.trading_pair_symbol_map_ready()
+
+    async def _connector_symbol_map(self):
+        return await self.connector.trading_pair_symbol_map()
+
     async def _get_bitget_ticker_data(self) -> Dict[str, Any]:
         """
         Fetch ticker data from Bitget's public API.
@@ -2781,6 +2787,7 @@ class MultiCoinGridController(ControllerBase):
 
     async def control_task(self):
         """Override to always update trends and determine actions, even if market_data_provider isn't ready"""
+        self._last_control_task_timestamp = time.time()
         mdp_ready = self.market_data_provider.ready if self.market_data_provider else False
 
         # HYBRID GRID v2.0: Check RiskGuard before any trading operations
@@ -3448,7 +3455,7 @@ class MultiCoinGridController(ControllerBase):
                     # 🔧 FIX: Don't wait for ALL order books to be ready (connector.ready)
                     # Only check if trading_pair_symbol_map is available (essential for coin discovery)
                     # This fixes the "kraken is not ready" spam (was waiting for 40 order books)
-                    if not self.connector.trading_pair_symbol_map_ready():
+                    if not self._connector_symbol_map_ready():
                         self.logger().warning(
                             f"⏳ Connector {
                                 self.config.connector_name} symbol map not ready yet, waiting...")
@@ -3463,7 +3470,7 @@ class MultiCoinGridController(ControllerBase):
                     # e.g. {"XRPEUR": "XRP-EUR"}
                     # Phase 1.3: Use error handling wrapper
                     trading_pair_map = await self._api_call_with_error_handling(
-                        self.connector.trading_pair_symbol_map
+                        self._connector_symbol_map
                     )
                     if trading_pair_map is None:
                         self.logger().error("❌ Failed to get trading pair map - API error")
@@ -3836,6 +3843,7 @@ class MultiCoinGridController(ControllerBase):
         # Fixes the bug where historical data was only loaded during discovery,
         # causing SmartEntry v2 to reject ALL trades with "Insufficient candle data".
         await self._ensure_historical_data_loaded()
+        self._last_processed_data_timestamp = time.time()
 
     async def _ensure_historical_data_loaded(self) -> None:
         """

@@ -599,7 +599,115 @@ async def start_hummingbot(summary: dict[str, Any], headless: bool) -> None:
     await quick_start(args, ETHKeyFileSecretManger(PAPER_PASSWORD))
 
 
-async def start_grid_hummingbot(headless: bool, root: Path) -> None:
+def grid_readiness_snapshot(application: Any) -> dict[str, Any]:
+    trading_core = getattr(application, "trading_core", None)
+    strategy = getattr(trading_core, "strategy", None)
+    connectors = list(getattr(strategy, "connectors", {}).values())
+    connector = connectors[0] if len(connectors) == 1 else None
+    tracker = getattr(connector, "order_book_tracker", None) if connector else None
+    order_books = getattr(connector, "order_books", {}) if connector else {}
+    trading_pairs = list(getattr(connector, "trading_pairs", [])) if connector else []
+    market_data_provider = getattr(strategy, "market_data_provider", None)
+    controllers = list(getattr(strategy, "controllers", {}).values()) if strategy else []
+    return {
+        "core_running": bool(getattr(trading_core, "_strategy_running", False)),
+        "connector_class": connector.__class__.__name__ if connector else None,
+        "connector_name": getattr(connector, "name", None),
+        "paper_display_name": getattr(connector, "display_name", None),
+        "connector_ready": bool(getattr(connector, "ready", False)),
+        "order_book_tracker_ready": bool(getattr(tracker, "ready", False)),
+        "order_book_pairs": sorted(order_books),
+        "trading_pairs": sorted(trading_pairs),
+        "market_data_provider_ready": bool(
+            getattr(market_data_provider, "ready", False)
+        ),
+        "strategy_ready_to_trade": bool(getattr(strategy, "ready_to_trade", False)),
+        "last_on_tick_timestamp": float(
+            getattr(strategy, "_last_on_tick_timestamp", 0)
+        ),
+        "controllers": [
+            {
+                "controller_name": str(controller.config.controller_name),
+                "status": str(controller.status),
+                "terminated": controller.terminated.is_set(),
+                "executors_update_event": controller.executors_update_event.is_set(),
+                "last_trend_update": float(
+                    getattr(controller, "_last_trend_update", 0)
+                ),
+                "last_control_task_timestamp": float(
+                    getattr(controller, "_last_control_task_timestamp", 0)
+                ),
+                "last_processed_data_timestamp": float(
+                    getattr(controller, "_last_processed_data_timestamp", 0)
+                ),
+                "idle_mode_active": bool(
+                    getattr(controller, "_idle_mode_active", False)
+                ),
+                "last_idle_scan_time": float(
+                    getattr(controller, "_last_idle_scan_time", 0)
+                ),
+                "monitored_coins": len(
+                    getattr(controller, "monitored_coins", [])
+                ),
+                "kill_switch_logged": bool(
+                    getattr(controller, "_kill_switch_logged", False)
+                ),
+                "startup_block_reason": str(
+                    getattr(controller, "_startup_block_reason", "")
+                ),
+            }
+            for controller in controllers
+        ],
+    }
+
+
+def grid_operational_proof(application: Any, buy_cap: int) -> dict[str, Any] | None:
+    trading_core = getattr(application, "trading_core", None)
+    strategy = getattr(trading_core, "strategy", None)
+    snapshot = grid_readiness_snapshot(application)
+    controllers = list(getattr(strategy, "controllers", {}).values()) if strategy else []
+    market_data_provider = getattr(strategy, "market_data_provider", None)
+    if not all((
+        snapshot["core_running"],
+        snapshot["paper_display_name"].endswith("_PaperTrade")
+        if snapshot["paper_display_name"] else False,
+        snapshot["connector_ready"],
+        snapshot["order_book_tracker_ready"],
+        bool(snapshot["order_book_pairs"]),
+        bool(snapshot["trading_pairs"]),
+        snapshot["market_data_provider_ready"],
+        snapshot["strategy_ready_to_trade"],
+        snapshot["last_on_tick_timestamp"] > 0,
+        bool(controllers),
+    )):
+        return None
+    if any(
+        controller._executor_open_order_cap(float(market_data_provider.time())) != buy_cap
+        for controller in controllers
+    ):
+        return None
+    if any(
+        float(getattr(controller, "_last_control_task_timestamp", 0)) <= 0
+        or float(getattr(controller, "_last_processed_data_timestamp", 0)) <= 0
+        for controller in controllers
+    ):
+        return None
+    proof = dict(snapshot)
+    proof.update({
+        "controller_processed_data": {
+            str(controller.config.controller_name): {
+                "last_trend_update": float(controller._last_trend_update),
+                "effective_buy_cap": controller._executor_open_order_cap(
+                    float(market_data_provider.time())
+                ),
+            }
+            for controller in controllers
+        },
+    })
+    return proof
+
+
+async def start_grid_hummingbot(headless: bool, root: Path, buy_cap: int) -> None:
     from bin.hummingbot_quickstart import quick_start
     from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
     from hummingbot.client.hummingbot_application import HummingbotApplication
@@ -613,12 +721,20 @@ async def start_grid_hummingbot(headless: bool, root: Path) -> None:
     )
     task = asyncio.create_task(quick_start(args, ETHKeyFileSecretManger(PAPER_PASSWORD)))
     try:
+        next_diagnostic = 0.0
         while not task.done():
             application = HummingbotApplication._main_app
-            trading_core = getattr(application, "trading_core", None)
-            if trading_core is not None and trading_core._strategy_running:
-                register_start(root)
+            operational_proof = (
+                grid_operational_proof(application, buy_cap)
+                if application is not None else None
+            )
+            if operational_proof is not None:
+                register_start(root, operational_proof)
                 break
+            now = time.monotonic()
+            if application is not None and now >= next_diagnostic:
+                write_json(root / "readiness.json", grid_readiness_snapshot(application))
+                next_diagnostic = now + 2.0
             await asyncio.sleep(0.1)
         await task
     finally:
@@ -626,10 +742,12 @@ async def start_grid_hummingbot(headless: bool, root: Path) -> None:
             task.cancel()
 
 
-def register_start(root: Path) -> None:
+def register_start(root: Path, operational_proof: dict[str, Any] | None = None) -> None:
     started_at = time.time()
     manifest = read_json(root / "run_manifest.json")
     manifest["started_at"] = started_at
+    if operational_proof is not None:
+        manifest["operational_proof"] = operational_proof
     write_json(root / "run_manifest.json", manifest)
     write_json(
         root / "run_state.json",
@@ -738,7 +856,7 @@ def start_grid_instance(buy_cap: int, headless: bool) -> None:
 
         print_grid_summary(summary)
         try:
-            asyncio.run(start_grid_hummingbot(headless, root))
+            asyncio.run(start_grid_hummingbot(headless, root, buy_cap))
         finally:
             register_stop(root)
 
