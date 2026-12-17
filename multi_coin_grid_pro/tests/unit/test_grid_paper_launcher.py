@@ -1,6 +1,12 @@
+import asyncio
 import importlib.util
+import os
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from hummingbot.client.config.client_config_map import ClientConfigMap
+from hummingbot.client.config.config_helpers import ClientConfigAdapter
+from hummingbot.core.trading_core import StrategyType, TradingCore
 from multi_coin_grid_pro.spot_bitget.config_schema import SpotGridBitgetConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -70,3 +76,65 @@ def test_grid_paper_refuses_live_connector_source(monkeypatch, tmp_path: Path):
         assert "source must be configured with connector_name=bitget" in str(exc)
     else:
         raise AssertionError("Expected non-Bitget source config to be rejected")
+
+
+def test_grid_strategy_loads_after_isolated_chdir(monkeypatch, tmp_path: Path):
+    monkeypatch.chdir(tmp_path)
+
+    trading_core = TradingCore(ClientConfigAdapter(ClientConfigMap()))
+
+    assert trading_core.detect_strategy_type("spot_grid_bitget") is StrategyType.V2
+    strategy_class, config = trading_core.load_script_class("spot_grid_bitget")
+    assert strategy_class.__name__ == "BitgetSpotGridStrategy"
+    assert config is None
+    assert trading_core.scripts_path == Path("scripts")
+    assert os.getcwd() == str(tmp_path)
+
+
+def test_grid_strategy_initialization_selects_paper_connector(monkeypatch, tmp_path: Path):
+    prepared = _prepare_all(monkeypatch, tmp_path)
+    summary = dict(prepared[0][1])
+    launcher.patch_hummingbot_paths(Path(summary["runtime_root"]))
+    monkeypatch.chdir(Path(summary["runtime_root"]))
+    monkeypatch.setenv("MULTI_COIN_GRID_CONFIG_FILE", summary["config_file"])
+    trading_core = TradingCore(ClientConfigAdapter(ClientConfigMap()))
+    trading_core.strategy_name = "spot_grid_bitget"
+    trading_core._strategy_file_name = "spot_grid_bitget"
+    trading_core.initialize_markets = AsyncMock()
+    strategy_class, _ = trading_core.load_script_class("spot_grid_bitget")
+
+    with patch.object(strategy_class, "__init__", MagicMock(return_value=None)):
+        asyncio.run(trading_core._initialize_script_strategy())
+
+    initialized_markets = trading_core.initialize_markets.await_args.args[0]
+    assert initialized_markets
+    assert {connector for connector, _ in initialized_markets} == {"bitget_paper_trade"}
+
+
+def test_failed_grid_strategy_start_does_not_open_measurement_window(monkeypatch, tmp_path: Path):
+    from hummingbot.client.hummingbot_application import HummingbotApplication
+
+    root = tmp_path / "failed_grid"
+    root.mkdir()
+    launcher.write_json(
+        root / "run_manifest.json",
+        {"instance_id": root.name, "buy_cap": 2},
+    )
+    launcher.register_process(root)
+
+    async def fail_start(*args, **kwargs):
+        raise SystemExit(1)
+
+    monkeypatch.setattr("bin.hummingbot_quickstart.quick_start", fail_start)
+    HummingbotApplication._main_app = None
+
+    try:
+        asyncio.run(launcher.start_grid_hummingbot(True, root))
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("Expected failed Hummingbot startup to propagate")
+
+    manifest = launcher.read_json(root / "run_manifest.json")
+    assert "started_at" not in manifest
+    assert launcher.runtime_state(root)["pid"] > 0

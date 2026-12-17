@@ -599,9 +599,10 @@ async def start_hummingbot(summary: dict[str, Any], headless: bool) -> None:
     await quick_start(args, ETHKeyFileSecretManger(PAPER_PASSWORD))
 
 
-async def start_grid_hummingbot(headless: bool) -> None:
+async def start_grid_hummingbot(headless: bool, root: Path) -> None:
     from bin.hummingbot_quickstart import quick_start
     from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
+    from hummingbot.client.hummingbot_application import HummingbotApplication
 
     args = argparse.Namespace(
         config_file_name="spot_grid_bitget.py",
@@ -610,7 +611,19 @@ async def start_grid_hummingbot(headless: bool) -> None:
         auto_set_permissions=None,
         headless=headless,
     )
-    await quick_start(args, ETHKeyFileSecretManger(PAPER_PASSWORD))
+    task = asyncio.create_task(quick_start(args, ETHKeyFileSecretManger(PAPER_PASSWORD)))
+    try:
+        while not task.done():
+            application = HummingbotApplication._main_app
+            trading_core = getattr(application, "trading_core", None)
+            if trading_core is not None and trading_core._strategy_running:
+                register_start(root)
+                break
+            await asyncio.sleep(0.1)
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 def register_start(root: Path) -> None:
@@ -624,6 +637,18 @@ def register_start(root: Path) -> None:
             "pid": os.getpid(),
             "process_start_ticks": process_start_ticks(os.getpid()),
             "started_at": started_at,
+            "stopped_at": None,
+        },
+    )
+
+
+def register_process(root: Path) -> None:
+    write_json(
+        root / "run_state.json",
+        {
+            "pid": os.getpid(),
+            "process_start_ticks": process_start_ticks(os.getpid()),
+            "started_at": None,
             "stopped_at": None,
         },
     )
@@ -709,11 +734,11 @@ def start_grid_instance(buy_cap: int, headless: bool) -> None:
             summary = prepare_grid_runtime(buy_cap)
             patch_grid_runtime_paths(root)
             asyncio.run(validate_grid_runtime(summary))
-            register_start(root)
+            register_process(root)
 
         print_grid_summary(summary)
         try:
-            asyncio.run(start_grid_hummingbot(headless))
+            asyncio.run(start_grid_hummingbot(headless, root))
         finally:
             register_stop(root)
 

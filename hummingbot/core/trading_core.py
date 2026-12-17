@@ -16,7 +16,7 @@ from hummingbot.client.config.config_data_types import BaseClientModel
 from hummingbot.client.config.config_helpers import ClientConfigAdapter, get_strategy_starter_file
 from hummingbot.client.config.strategy_config_data_types import BaseStrategyConfigMap
 from hummingbot.client.performance import PerformanceMetrics
-from hummingbot.client.settings import SCRIPT_STRATEGIES_MODULE, STRATEGIES
+from hummingbot.client.settings import SCRIPT_STRATEGIES_MODULE, SCRIPT_STRATEGIES_PATH, STRATEGIES
 from hummingbot.connector.connector_metrics_collector import DummyMetricsCollector, MetricsCollector
 from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
@@ -328,6 +328,11 @@ class TradingCore:
     def is_script_strategy(self, strategy_name: str) -> bool:
         """Check if the strategy is a script strategy."""
         script_file = self.scripts_path / f"{strategy_name}.py"
+        if (
+            not script_file.exists()
+            and self.scripts_path == Path("scripts")
+        ):
+            script_file = SCRIPT_STRATEGIES_PATH / f"{strategy_name}.py"
         return script_file.exists()
 
     def _is_v2_script_strategy(self, strategy_name: str) -> bool:
@@ -511,6 +516,10 @@ class TradingCore:
     async def _initialize_script_strategy(self):
         """Initialize a script strategy using consolidated approach."""
         script_strategy_class, config = self.load_script_class(self.strategy_name)
+        if config is None:
+            init_markets = getattr(script_strategy_class, "init_markets", None)
+            if init_markets is not None:
+                init_markets()
 
         # Get markets from script class
         markets_list = []
