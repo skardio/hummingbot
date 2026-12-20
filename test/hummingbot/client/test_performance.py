@@ -438,6 +438,296 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
             float(metrics.total_pnl), -0.300379686, places=9
         )
 
+    @staticmethod
+    def edge_closed_fills():
+        first_buy = PerformanceMetricsUnitTest.edge_buy_fill()
+        second_buy = PerformanceMetricsUnitTest.edge_buy_fill()
+        second_buy.order_id = "buy-edge-2"
+        second_buy.exchange_trade_id = "buy-edge-2-exchange"
+        second_buy.timestamp += 1
+        second_buy.amount = Decimal("50.77")
+        second_buy.price = Decimal("0.2057")
+        second_buy.trade_fee = AddedToCostTradeFee(
+            flat_fees=[TokenAmount("EDGE", Decimal("0.05077"))]
+        ).to_json()
+        sell = TradeFill(
+            config_file_path="spot_grid_bitget",
+            strategy="spot_grid_bitget",
+            market="bitget",
+            symbol="EDGE-USDT",
+            base_asset="EDGE",
+            quote_asset="USDT",
+            timestamp=int(time.time() * 1000) + 1000,
+            order_id="sell-edge",
+            trade_type="SELL",
+            order_type="LIMIT",
+            price=Decimal("0.2047"),
+            amount=Decimal("101.41"),
+            trade_fee=DeductedFromReturnsTradeFee(
+                flat_fees=[TokenAmount("USDT", Decimal("0.02075863"))]
+            ).to_json(),
+            exchange_trade_id="sell-edge-exchange",
+            position=PositionAction.NIL.value,
+        )
+        return [first_buy, second_buy, sell]
+
+    def test_edge_fixture_reconstructs_net_asset_mutations_and_start_balances(self):
+        connector = self.connector("EDGE-USDT", Decimal("0.2047"), exchange="bitget")
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT",
+                self.edge_closed_fills(),
+                {
+                    "EDGE": Decimal("0.00848"),
+                    "USDT": Decimal("99.69787937"),
+                },
+                connector=connector,
+            )
+        )
+
+        self.assertEqual(metrics.b_vol_base, Decimal("101.52"))
+        self.assertEqual(metrics.base_fee_amount, Decimal("0.10152"))
+        self.assertEqual(metrics.buy_base_fee_amount, Decimal("0.10152"))
+        self.assertEqual(metrics.sell_base_fee_amount, Decimal("0"))
+        self.assertEqual(metrics.quote_fee_amount, Decimal("0.02075863"))
+        self.assertEqual(metrics.sell_quote_fee_amount, Decimal("0.02075863"))
+        self.assertEqual(metrics.net_base_received, Decimal("101.41848"))
+        self.assertEqual(metrics.net_base_mutation, Decimal("0.00848"))
+        self.assertEqual(metrics.net_quote_mutation, Decimal("-0.30212063"))
+        self.assertEqual(metrics.start_base_bal, Decimal("0"))
+        self.assertEqual(metrics.start_quote_bal, Decimal("100"))
+        self.assertEqual(metrics.total_pnl, Decimal("-0.300384774"))
+
+    def test_edge_open_position_reconstructs_non_negative_start_balances(self):
+        connector = self.connector("EDGE-USDT", Decimal("0.2059"), exchange="bitget")
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT",
+                [self.edge_buy_fill()],
+                {
+                    "EDGE": Decimal("50.69925"),
+                    "USDT": Decimal("989.4034"),
+                },
+                connector=connector,
+            )
+        )
+
+        self.assertEqual(metrics.start_base_bal, Decimal("0"))
+        self.assertEqual(metrics.start_quote_bal, Decimal("1000"))
+        self.assertEqual(metrics.net_base_mutation, Decimal("50.69925"))
+        self.assertEqual(metrics.net_quote_mutation, Decimal("-10.5966"))
+        self.assertEqual(metrics.total_pnl, Decimal("-0.157624425"))
+
+    def test_partial_fills_accumulate_net_mutations_and_fees_independently(self):
+        connector = self.connector("EDGE-USDT", Decimal("0.2059"), exchange="bitget")
+        first = self.edge_buy_fill()
+        first.amount = Decimal("25")
+        first.trade_fee = AddedToCostTradeFee(
+            flat_fees=[TokenAmount("EDGE", Decimal("0.025"))]
+        ).to_json()
+        second = self.edge_buy_fill()
+        second.exchange_trade_id = "buy-edge-partial-2"
+        second.timestamp += 1
+        second.amount = Decimal("25.75")
+        second.trade_fee = AddedToCostTradeFee(
+            flat_fees=[TokenAmount("EDGE", Decimal("0.02575"))]
+        ).to_json()
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT",
+                [first, second],
+                {"EDGE": Decimal("50.69925"), "USDT": Decimal("989.4034")},
+                connector=connector,
+            )
+        )
+
+        self.assertEqual(metrics.b_vol_base, Decimal("50.75"))
+        self.assertEqual(metrics.base_fee_amount, Decimal("0.05075"))
+        self.assertEqual(metrics.net_base_received, Decimal("50.69925"))
+        self.assertEqual(metrics.start_base_bal, Decimal("0"))
+        self.assertEqual(metrics.start_quote_bal, Decimal("1000"))
+
+    def test_edge_reconstruction_preserves_existing_inventory(self):
+        connector = self.connector("EDGE-USDT", Decimal("0.2047"), exchange="bitget")
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT",
+                self.edge_closed_fills(),
+                {
+                    "EDGE": Decimal("10.00848"),
+                    "USDT": Decimal("149.69787937"),
+                },
+                connector=connector,
+            )
+        )
+
+        self.assertEqual(metrics.start_base_bal, Decimal("10"))
+        self.assertEqual(metrics.start_quote_bal, Decimal("150"))
+        self.assertEqual(metrics.total_pnl, Decimal("-0.300384774"))
+
+    def test_percentage_and_flat_base_quote_fees_are_applied_once(self):
+        connector = self.connector("AAA-USDT", Decimal("2"), exchange="bitget")
+        trade = TradeFill(
+            config_file_path="test",
+            strategy="test",
+            market="bitget",
+            symbol="AAA-USDT",
+            base_asset="AAA",
+            quote_asset="USDT",
+            timestamp=int(time.time() * 1000),
+            order_id="percent-fee-buy",
+            trade_type="BUY",
+            order_type="LIMIT",
+            price=Decimal("2"),
+            amount=Decimal("10"),
+            trade_fee=AddedToCostTradeFee(
+                percent=Decimal("0.01"),
+                flat_fees=[TokenAmount("AAA", Decimal("0.1"))],
+            ).to_json(),
+            exchange_trade_id="percent-fee-buy-exchange",
+            position=PositionAction.NIL.value,
+        )
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "AAA-USDT",
+                [trade],
+                {"AAA": Decimal("9.9"), "USDT": Decimal("979.8")},
+                connector=connector,
+            )
+        )
+
+        self.assertEqual(metrics.net_base_mutation, Decimal("9.9"))
+        self.assertEqual(metrics.net_quote_mutation, Decimal("-20.2"))
+        self.assertEqual(metrics.base_fee_amount, Decimal("0.1"))
+        self.assertEqual(metrics.quote_fee_amount, Decimal("0.2"))
+        self.assertEqual(metrics.start_base_bal, Decimal("0"))
+        self.assertEqual(metrics.start_quote_bal, Decimal("1000"))
+        self.assertEqual(metrics.total_pnl, Decimal("-0.4"))
+
+    def test_third_token_fee_does_not_mutate_spot_assets_and_is_subtracted_once(self):
+        rate_oracle = RateOracle()
+        rate_oracle._prices["BNB-USDT"] = Decimal("2")
+        RateOracle._shared_instance = rate_oracle
+        connector = self.connector("AAA-USDT", Decimal("2"), exchange="bitget")
+        trade = TradeFill(
+            config_file_path="test",
+            strategy="test",
+            market="bitget",
+            symbol="AAA-USDT",
+            base_asset="AAA",
+            quote_asset="USDT",
+            timestamp=int(time.time() * 1000),
+            order_id="third-token-fee",
+            trade_type="BUY",
+            order_type="LIMIT",
+            price=Decimal("2"),
+            amount=Decimal("10"),
+            trade_fee=AddedToCostTradeFee(
+                flat_fees=[TokenAmount("BNB", Decimal("1"))],
+            ).to_json(),
+            exchange_trade_id="third-token-fee-exchange",
+            position=PositionAction.NIL.value,
+        )
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "AAA-USDT",
+                [trade],
+                {"AAA": Decimal("10"), "USDT": Decimal("980")},
+                connector=connector,
+            )
+        )
+
+        self.assertEqual(metrics.net_base_mutation, Decimal("10"))
+        self.assertEqual(metrics.net_quote_mutation, Decimal("-20"))
+        self.assertEqual(metrics.external_fee_in_quote, Decimal("2"))
+        self.assertEqual(metrics.total_pnl, Decimal("-2"))
+
+    def test_deducted_buy_base_and_sell_fees_are_reconstructed_by_side(self):
+        connector = self.connector("AAA-USDT", Decimal("2.1"), exchange="bitget")
+        buy = TradeFill(
+            config_file_path="test",
+            strategy="test",
+            market="bitget",
+            symbol="AAA-USDT",
+            base_asset="AAA",
+            quote_asset="USDT",
+            timestamp=int(time.time() * 1000),
+            order_id="deducted-buy",
+            trade_type="BUY",
+            order_type="LIMIT",
+            price=Decimal("2"),
+            amount=Decimal("10"),
+            trade_fee=DeductedFromReturnsTradeFee(
+                percent=Decimal("0.01"),
+            ).to_json(),
+            exchange_trade_id="deducted-buy-exchange",
+            position=PositionAction.NIL.value,
+        )
+        sell = TradeFill(
+            config_file_path="test",
+            strategy="test",
+            market="bitget",
+            symbol="AAA-USDT",
+            base_asset="AAA",
+            quote_asset="USDT",
+            timestamp=int(time.time() * 1000) + 1,
+            order_id="deducted-sell",
+            trade_type="SELL",
+            order_type="LIMIT",
+            price=Decimal("2.1"),
+            amount=Decimal("5"),
+            trade_fee=DeductedFromReturnsTradeFee(
+                percent=Decimal("0.01"),
+                flat_fees=[TokenAmount("AAA", Decimal("0.02"))],
+            ).to_json(),
+            exchange_trade_id="deducted-sell-exchange",
+            position=PositionAction.NIL.value,
+        )
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "AAA-USDT",
+                [buy, sell],
+                {"AAA": Decimal("4.88"), "USDT": Decimal("990.395")},
+                connector=connector,
+            )
+        )
+
+        self.assertEqual(metrics.buy_base_fee_amount, Decimal("0.1"))
+        self.assertEqual(metrics.sell_base_fee_amount, Decimal("0.02"))
+        self.assertEqual(metrics.sell_quote_fee_amount, Decimal("0.105"))
+        self.assertEqual(metrics.net_base_received, Decimal("9.9"))
+        self.assertEqual(metrics.net_base_mutation, Decimal("4.88"))
+        self.assertEqual(metrics.net_quote_mutation, Decimal("-9.605"))
+        self.assertEqual(metrics.start_base_bal, Decimal("0"))
+        self.assertEqual(metrics.start_quote_bal, Decimal("1000"))
+        self.assertEqual(metrics.total_pnl, Decimal("0.643"))
+
+    def test_missing_fee_data_is_explicitly_unavailable(self):
+        connector = self.connector("EDGE-USDT", Decimal("0.2059"), exchange="bitget")
+        trade = self.edge_buy_fill()
+        del trade.trade_fee["flat_fees"]
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT",
+                [trade],
+                {"EDGE": Decimal("50.69925"), "USDT": Decimal("989.4034")},
+                connector=connector,
+            )
+        )
+
+        self.assertFalse(metrics.valuation_available)
+        self.assertFalse(metrics.fee_data_available)
+        self.assertEqual(metrics.valuation_status, "FEE_DATA_UNAVAILABLE")
+        self.assertIsNone(metrics.total_pnl)
+
     def test_history_rendering_marks_price_unavailable(self):
         metrics = PerformanceMetrics()
         metrics.valuation_available = False

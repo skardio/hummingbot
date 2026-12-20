@@ -33,6 +33,16 @@ class PerformanceMetrics:
     b_vol_quote: Decimal = s_decimal_0
     s_vol_quote: Decimal = s_decimal_0
     tot_vol_quote: Decimal = s_decimal_0
+    net_base_mutation: Decimal = s_decimal_0
+    net_quote_mutation: Decimal = s_decimal_0
+    base_fee_amount: Decimal = s_decimal_0
+    buy_base_fee_amount: Decimal = s_decimal_0
+    sell_base_fee_amount: Decimal = s_decimal_0
+    quote_fee_amount: Decimal = s_decimal_0
+    buy_quote_fee_amount: Decimal = s_decimal_0
+    sell_quote_fee_amount: Decimal = s_decimal_0
+    net_base_received: Decimal = s_decimal_0
+    external_fee_in_quote: Decimal = s_decimal_0
 
     avg_b_price: Decimal = s_decimal_0
     avg_s_price: Decimal = s_decimal_0
@@ -57,6 +67,8 @@ class PerformanceMetrics:
     valuation_available: bool = True
     valuation_status: str = "AVAILABLE"
     fee_valuation_available: bool = True
+    fee_data_available: bool = True
+    fee_data_status: str = "AVAILABLE"
 
     def __init__(self):
         # fees is a dictionary of token and total fee amount paid in that token.
@@ -64,6 +76,8 @@ class PerformanceMetrics:
         self.valuation_available = True
         self.valuation_status = "AVAILABLE"
         self.fee_valuation_available = True
+        self.fee_data_available = True
+        self.fee_data_status = "AVAILABLE"
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -206,12 +220,14 @@ class PerformanceMetrics:
                 buys.append(trade)
                 self.b_vol_base += Decimal(str(trade.amount))
                 self.b_vol_quote += Decimal(str(trade.amount)) * Decimal(str(trade.price)) * Decimal("-1")
+                self.net_base_mutation += Decimal(str(trade.amount))
+                self.net_quote_mutation -= Decimal(str(trade.amount)) * Decimal(str(trade.price))
             elif trade.trade_type.upper() == TradeType.SELL.name.upper():
                 sells.append(trade)
                 self.s_vol_base += Decimal(str(trade.amount)) * Decimal("-1")
                 self.s_vol_quote += Decimal(str(trade.amount)) * Decimal(str(trade.price))
-
-            self.s_vol_quote += self._process_deducted_fees_impact_in_quote_vol(trade)
+                self.net_base_mutation -= Decimal(str(trade.amount))
+                self.net_quote_mutation += Decimal(str(trade.amount)) * Decimal(str(trade.price))
 
         self.tot_vol_base = self.b_vol_base + self.s_vol_base
         self.tot_vol_quote = self.b_vol_quote + self.s_vol_quote
@@ -250,53 +266,178 @@ class PerformanceMetrics:
         require_connector_base_rate: bool = False,
     ):
         for trade in trades:
+            fee_type = ""
             fee_percent = None
-            trade_price = None
-            trade_amount = None
+            percent_token = None
+            flat_fees = []
             if self._is_trade_fill(trade):
-                if trade.trade_fee.get("percent") is not None:
-                    trade_price = Decimal(str(trade.price))
-                    trade_amount = Decimal(str(trade.amount))
-                    fee_percent = Decimal(str(trade.trade_fee["percent"]))
-                flat_fees = [TokenAmount(token=flat_fee["token"], amount=Decimal(flat_fee["amount"]))
-                             for flat_fee in trade.trade_fee.get("flat_fees", [])]
-            else:  # assume this is Trade object
-                if trade.trade_fee.percent is not None:
-                    trade_price = Decimal(trade.price)
-                    trade_amount = Decimal(trade.amount)
-                    fee_percent = Decimal(trade.trade_fee.percent)
-                flat_fees = trade.trade_fee.flat_fees
-
-            if fee_percent is not None:
-                self.fees[quote] += trade_price * trade_amount * fee_percent
-            for flat_fee in flat_fees:
-                self.fees[flat_fee.token] += flat_fee.amount
-
-        for fee_token, fee_amount in self.fees.items():
-            if fee_token == quote:
-                self.fee_in_quote += fee_amount
-            elif require_connector_base_rate and fee_token == base:
-                if fee_amount == 0:
+                if not isinstance(trade.trade_fee, dict):
+                    self.fee_data_available = False
                     continue
-                elif connector_spot_price is not None:
-                    self.fee_in_quote += fee_amount * connector_spot_price
+                required_keys = {"percent", "percent_token", "flat_fees", "fee_type"}
+                if not required_keys.issubset(trade.trade_fee):
+                    self.fee_data_available = False
+                    continue
+                try:
+                    fee_type = trade.trade_fee["fee_type"]
+                    fee_percent = Decimal(str(trade.trade_fee["percent"]))
+                    percent_token = trade.trade_fee["percent_token"]
+                    flat_fees = [
+                        TokenAmount(
+                            token=flat_fee["token"],
+                            amount=Decimal(str(flat_fee["amount"])),
+                        )
+                        for flat_fee in trade.trade_fee["flat_fees"]
+                    ]
+                except (ArithmeticError, KeyError, TypeError, ValueError):
+                    self.fee_data_available = False
+                    continue
+            else:  # assume this is Trade object
+                try:
+                    fee_percent = Decimal(str(trade.trade_fee.percent))
+                    percent_token = trade.trade_fee.percent_token
+                    fee_type = trade.trade_fee.type_descriptor_for_json()
+                    flat_fees = trade.trade_fee.flat_fees
+                except (ArithmeticError, AttributeError, TypeError, ValueError):
+                    self.fee_data_available = False
+                    continue
+
+            if fee_percent is not None and (
+                not fee_percent.is_finite() or fee_percent < 0
+            ):
+                self.fee_data_available = False
+                continue
+
+            trade_amount = Decimal(str(trade.amount))
+            trade_price = Decimal(str(trade.price))
+            quote_notional = trade_amount * trade_price
+            percentage_fee_quote = quote_notional * fee_percent
+            fee_items = [(flat_fee, None) for flat_fee in flat_fees]
+            if fee_percent > 0:
+                if percent_token:
+                    fee_token = percent_token
+                elif (
+                    trade.trade_type.upper() == TradeType.BUY.name
+                    and fee_type == DeductedFromReturnsTradeFee.type_descriptor_for_json()
+                ):
+                    fee_token = base
                 else:
+                    fee_token = quote
+
+                fee_amount = await self._fee_amount_from_quote_value(
+                    fee_token,
+                    percentage_fee_quote,
+                    base,
+                    quote,
+                    trade_price,
+                )
+                if fee_amount is None:
+                    continue
+                fee_items.append((
+                    TokenAmount(token=fee_token, amount=fee_amount),
+                    percentage_fee_quote,
+                ))
+
+            for flat_fee, quote_value_override in fee_items:
+                if (
+                    not flat_fee.amount.is_finite()
+                    or flat_fee.amount < 0
+                    or not flat_fee.token
+                ):
+                    self.fee_data_available = False
+                    continue
+                self.fees[flat_fee.token] += flat_fee.amount
+                await self._apply_fee_to_mutations(
+                    flat_fee,
+                    base,
+                    quote,
+                    trade.trade_type,
+                    trade_price,
+                    connector_spot_price,
+                    require_connector_base_rate,
+                    quote_value_override,
+                )
+
+        if not self.fee_data_available:
+            self.fee_data_status = "FEE_DATA_UNAVAILABLE"
+        self.fee_valuation_available = (
+            self.fee_valuation_available and self.fee_data_available
+        )
+
+    async def _fee_amount_from_quote_value(
+        self,
+        fee_token: str,
+        quote_value: Decimal,
+        base: Optional[str],
+        quote: str,
+        trade_price: Decimal,
+    ) -> Optional[Decimal]:
+        if quote_value == 0:
+            return Decimal("0")
+        if fee_token == quote:
+            return quote_value
+        if fee_token == base:
+            return quote_value / trade_price if trade_price > 0 else None
+
+        rate_pair = combine_to_hb_trading_pair(fee_token, quote)
+        rate = await RateOracle.get_instance().stored_or_live_rate(rate_pair)
+        if rate is None or rate <= 0:
+            self.fee_valuation_available = False
+            self.logger().warning(
+                f"Could not value fee token {fee_token} in {quote}; PNL value is unavailable."
+            )
+            return None
+        return quote_value / rate
+
+    async def _apply_fee_to_mutations(
+        self,
+        fee: TokenAmount,
+        base: Optional[str],
+        quote: str,
+        trade_type: str,
+        trade_price: Decimal,
+        connector_spot_price: Optional[Decimal],
+        require_connector_base_rate: bool,
+        quote_value_override: Optional[Decimal] = None,
+    ) -> None:
+        if fee.amount == 0:
+            return
+        if fee.token == base:
+            self.net_base_mutation -= fee.amount
+            self.base_fee_amount += fee.amount
+            if trade_type.upper() == TradeType.BUY.name:
+                self.buy_base_fee_amount += fee.amount
+            elif trade_type.upper() == TradeType.SELL.name:
+                self.sell_base_fee_amount += fee.amount
+            price = connector_spot_price if require_connector_base_rate else trade_price
+            if price is None or price <= 0:
+                self.fee_valuation_available = False
+                return
+            self.fee_in_quote += fee.amount * price
+        elif fee.token == quote:
+            self.net_quote_mutation -= fee.amount
+            self.quote_fee_amount += fee.amount
+            if trade_type.upper() == TradeType.BUY.name:
+                self.buy_quote_fee_amount += fee.amount
+            elif trade_type.upper() == TradeType.SELL.name:
+                self.sell_quote_fee_amount += fee.amount
+            self.fee_in_quote += fee.amount
+        else:
+            if quote_value_override is not None:
+                fee_quote = quote_value_override
+            else:
+                rate_pair = combine_to_hb_trading_pair(fee.token, quote)
+                rate = await RateOracle.get_instance().stored_or_live_rate(rate_pair)
+                if rate is None or rate <= 0:
                     self.fee_valuation_available = False
                     self.logger().warning(
-                        f"Could not value {fee_token} fee with connector spot price; "
+                        f"Could not value fee token {fee.token} in {quote}; "
                         "PNL value is unavailable."
                     )
-            else:
-                rate_pair: str = combine_to_hb_trading_pair(fee_token, quote)
-                last_price = await RateOracle.get_instance().stored_or_live_rate(rate_pair)
-                if last_price is not None:
-                    self.fee_in_quote += fee_amount * last_price
-                elif fee_amount != 0:
-                    self.logger().warning(
-                        f"Could not find exchange rate for {rate_pair} "
-                        f"using {RateOracle.get_instance()}. PNL value will be inconsistent."
-                    )
-                    self.fee_valuation_available = False
+                    return
+                fee_quote = fee.amount * rate
+            self.external_fee_in_quote += fee_quote
+            self.fee_in_quote += fee_quote
 
     def _calculate_trade_pnl(self, buys: list, sells: list):
         self.trade_pnl = self.cur_value - self.hold_value
@@ -403,9 +544,6 @@ class PerformanceMetrics:
 
         self.cur_base_bal = current_balances.get(base, s_decimal_0)
         self.cur_quote_bal = current_balances.get(quote, s_decimal_0)
-        self.start_base_bal = self.cur_base_bal - self.tot_vol_base
-        self.start_quote_bal = self.cur_quote_bal - self.tot_vol_quote
-
         self.start_price = Decimal(str(trades[0].price))
         derivatives = self._are_derivatives(trades)
         require_connector_base_rate = not derivatives and (
@@ -431,9 +569,25 @@ class PerformanceMetrics:
             require_connector_base_rate=require_connector_base_rate,
         )
 
-        if not self.valuation_available or not self.fee_valuation_available:
+        if derivatives:
+            self.start_base_bal = self.cur_base_bal - self.tot_vol_base
+            self.start_quote_bal = self.cur_quote_bal - self.tot_vol_quote
+        else:
+            self.net_base_received = self.b_vol_base - self.buy_base_fee_amount
+            self.start_base_bal = self.cur_base_bal - self.net_base_mutation
+            self.start_quote_bal = self.cur_quote_bal - self.net_quote_mutation
+
+        if (
+            not self.valuation_available
+            or not self.fee_valuation_available
+            or not self.fee_data_available
+        ):
             self.valuation_available = False
-            self.valuation_status = PRICE_UNAVAILABLE
+            self.valuation_status = (
+                PRICE_UNAVAILABLE
+                if self.fee_data_available
+                else self.fee_data_status
+            )
             self.cur_price = None
             self.hold_value = None
             self.cur_value = None
@@ -451,5 +605,9 @@ class PerformanceMetrics:
         self.cur_value = (self.cur_base_bal * self.cur_price) + self.cur_quote_bal
         self._calculate_trade_pnl(buys, sells)
 
-        self.total_pnl = self.trade_pnl - self.fee_in_quote
+        self.total_pnl = (
+            self.trade_pnl - self.fee_in_quote
+            if derivatives
+            else self.trade_pnl - self.external_fee_in_quote
+        )
         self.return_pct = self.divide(self.total_pnl, self.hold_value)
