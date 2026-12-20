@@ -11673,9 +11673,14 @@ class MultiCoinGridController(ControllerBase):
 
     @staticmethod
     def _completed_buy_orders(executor: ExecutorInfo) -> List[dict]:
-        """Return distinct fully executed BUY orders owned by an executor."""
+        """Return distinct fully executed BUY orders, including live level state."""
         completed: Dict[str, dict] = {}
-        for payload in executor.custom_info.get("filled_orders") or []:
+        custom_info = executor.custom_info
+
+        for payload in (
+            list(custom_info.get("filled_orders") or [])
+            + list(custom_info.get("held_position_orders") or [])
+        ):
             if not isinstance(payload, dict):
                 continue
             if str(payload.get("trade_type", "")).upper() != "BUY":
@@ -11690,25 +11695,67 @@ class MultiCoinGridController(ControllerBase):
                 continue
             if amount > 0 and executed >= amount:
                 completed[order_id] = payload
+
+        levels = custom_info.get("levels_by_state") or {}
+        for state in ("OPEN_ORDER_FILLED", "CLOSE_ORDER_PLACED", "COMPLETE"):
+            for level in levels.get(state) or []:
+                if not isinstance(level, dict):
+                    continue
+                order_id = str(level.get("active_open_order") or "")
+                if not order_id or order_id in completed:
+                    continue
+                completed[order_id] = {
+                    "client_order_id": order_id,
+                    "trade_type": "BUY",
+                    "price": str(level.get("price") or 0),
+                    "executed_amount_quote": str(level.get("amount_quote") or 0),
+                    "last_update_timestamp": 0,
+                    "source_state": state,
+                    "level_id": level.get("id"),
+                }
         return list(completed.values())
 
     @staticmethod
-    def _next_inactive_buy_level(executor: ExecutorInfo, current_price: Decimal) -> Optional[dict]:
-        """Select the next unplaced lower BUY level without changing executor state."""
+    def _next_inactive_buy_level(
+        executor: ExecutorInfo,
+        current_price: Decimal,
+        completed_buys: List[dict],
+        preferred_level_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Keep the next candidate level stable across price ticks."""
         levels = executor.custom_info.get("levels_by_state") or {}
         inactive = levels.get("NOT_ACTIVE") or []
-        candidates = []
+        candidates: List[Tuple[Decimal, Decimal, str, dict]] = []
         for level in inactive:
             try:
                 price = Decimal(str(level.get("price")))
+                level_id = str(level.get("id") or "")
             except (TypeError, ValueError, ArithmeticError):
                 continue
-            if price > 0 and price <= current_price:
-                candidates.append((current_price - price, price, level))
+            if price <= 0:
+                continue
+            if preferred_level_id and level_id == preferred_level_id:
+                return level
+            candidates.append((abs(current_price - price), price, level_id, level))
         if not candidates:
             return None
-        _, _, level = min(candidates, key=lambda item: (item[0], item[1]))
-        return level
+
+        completed_prices = []
+        for order in completed_buys:
+            try:
+                price = Decimal(str(order.get("price") or 0))
+            except (TypeError, ValueError, ArithmeticError):
+                continue
+            if price > 0:
+                completed_prices.append(price)
+        if completed_prices:
+            reference = min(completed_prices)
+            lower = [candidate for candidate in candidates if candidate[1] < reference]
+            if lower:
+                # The next grid BUY is the closest lower level, even if current
+                # price has already crossed below it since the prior controller tick.
+                return max(lower, key=lambda item: item[1])[3]
+        return min(candidates, key=lambda item: (item[0], item[1], item[2]))[3]
 
     def _record_adaptive_buy_shadow(
         self,
@@ -11730,6 +11777,15 @@ class MultiCoinGridController(ControllerBase):
             data_missing.append("TREND_UNAVAILABLE")
         elif not getattr(trend, "candles", None):
             data_missing.append("CANDLES_UNAVAILABLE")
+        else:
+            trend_last_updated = getattr(trend, "last_updated", None)
+            price_update_interval = max(
+                1.0, float(getattr(self.config, "price_update_interval", 30))
+            )
+            if trend_last_updated is None:
+                data_missing.append("TREND_TIMESTAMP_UNAVAILABLE")
+            elif now - float(trend_last_updated) > price_update_interval * 3:
+                data_missing.append("TREND_STALE")
 
         freshness = None
         if self.staleness_guard is not None:
@@ -11762,6 +11818,8 @@ class MultiCoinGridController(ControllerBase):
                 }
             else:
                 data_missing.append("GRID_SCORE_INSUFFICIENT_CANDLES")
+        elif self.grid_suitability_scorer is None:
+            data_missing.append("GRID_SCORE_UNAVAILABLE")
 
         next_level_notional = Decimal(str(next_level.get("amount_quote") or 0))
         smart_entry = {
@@ -11785,7 +11843,10 @@ class MultiCoinGridController(ControllerBase):
                 else:
                     mtf_protection = self._check_multi_timeframe_buy(symbol)
             if getattr(self.config, "use_multi_timeframe", False):
-                mtf_conditions = self._check_multi_timeframe_buy_conditions(symbol)
+                mtf_conditions = self._check_multi_timeframe_buy_conditions(
+                    symbol,
+                    fail_open_on_error=False,
+                )
 
         executed_quote = sum(
             (Decimal(str(order.get("executed_amount_quote") or 0)) for order in completed_buys),
@@ -11794,6 +11855,9 @@ class MultiCoinGridController(ControllerBase):
         projected_quote = executed_quote + next_level_notional
         grid_cap_quote = Decimal(str(executor.config.total_amount_quote or 0))
         current_pair_exposure = self.current_exposure_per_coin.get(symbol, Decimal("0"))
+        already_reserved_quote = max(grid_cap_quote - executed_quote, Decimal("0"))
+        incremental_exposure = max(next_level_notional - already_reserved_quote, Decimal("0"))
+        projected_pair_exposure = current_pair_exposure + incremental_exposure
         risk_reference = Decimal(str(getattr(self.config, "risk_reference_balance", 0) or 0))
         max_pair_exposure = (
             risk_reference * exposure_pct_to_fraction(self.config.max_exposure_per_coin_pct)
@@ -11805,11 +11869,19 @@ class MultiCoinGridController(ControllerBase):
             hard_risk_blocks.append("KILL_SWITCH_ACTIVE")
         if grid_cap_quote > 0 and projected_quote > grid_cap_quote:
             hard_risk_blocks.append("GRID_EXPOSURE_EXCEEDED")
-        if max_pair_exposure > 0 and current_pair_exposure > max_pair_exposure:
+        if max_pair_exposure > 0 and projected_pair_exposure > max_pair_exposure:
             hard_risk_blocks.append("PAIR_EXPOSURE_EXCEEDED")
-        if smart_entry["allowed"] is False and smart_entry["reason_code"] not in {
+        smart_entry_data_error = smart_entry.get("reason_code") in {
             "DATA_INSUFFICIENT", "DATA_UNAVAILABLE", "EVALUATION_ERROR",
-        }:
+        } or smart_entry.get("indicators") is None
+        if smart_entry_data_error:
+            reason_code = str(smart_entry.get("reason_code") or "")
+            data_missing.append(
+                reason_code
+                if reason_code in {"DATA_INSUFFICIENT", "DATA_UNAVAILABLE", "EVALUATION_ERROR"}
+                else "SMART_ENTRY_DATA_UNAVAILABLE"
+            )
+        elif smart_entry["allowed"] is False:
             hard_risk_blocks.append("SMART_ENTRY_BLOCK")
         if current_grid_score is not None and current_grid_score["composite"] < current_grid_score["minimum"]:
             hard_risk_blocks.append("GRID_SCORE_BLOCK")
@@ -11902,6 +11974,9 @@ class MultiCoinGridController(ControllerBase):
                 "projected_executed_quote": str(projected_quote),
                 "grid_cap_quote": str(grid_cap_quote),
                 "current_pair_exposure": str(current_pair_exposure),
+                "already_reserved_quote": str(already_reserved_quote),
+                "incremental_exposure_quote": str(incremental_exposure),
+                "projected_pair_exposure": str(projected_pair_exposure),
                 "max_pair_exposure": str(max_pair_exposure),
             },
             "risk_blocks": hard_risk_blocks,
@@ -11969,20 +12044,37 @@ class MultiCoinGridController(ControllerBase):
             current_price = Decimal(str(getattr(trend, "current_price", 0) or 0))
             if current_price <= 0:
                 continue
-            next_level = self._next_inactive_buy_level(executor, current_price)
+            prior_state = self._adaptive_buy_shadow_states.get(executor.id) or {}
+            next_level = self._next_inactive_buy_level(
+                executor,
+                current_price,
+                completed_buys,
+                preferred_level_id=str((prior_state.get("key") or (None, None, None))[1] or "") or None,
+            )
             if next_level is None:
                 continue
 
             state_key = (candidate_buy, str(next_level.get("id")), str(next_level.get("price")))
             state = self._adaptive_buy_shadow_states.setdefault(
                 executor.id,
-                {"key": state_key, "initial": False, "touched": False},
+                {"key": state_key, "initial": False, "touched": False, "previous_price": None},
             )
             if state["key"] != state_key:
                 state.clear()
-                state.update({"key": state_key, "initial": False, "touched": False})
+                state.update({
+                    "key": state_key,
+                    "initial": False,
+                    "touched": False,
+                    "previous_price": None,
+                })
 
-            reached = current_price <= Decimal(str(next_level.get("price") or 0))
+            level_price = Decimal(str(next_level.get("price") or 0))
+            previous_price = state.get("previous_price")
+            reached = current_price <= level_price
+            crossed = (
+                previous_price is not None
+                and Decimal(str(previous_price)) > level_price >= current_price
+            )
             if not state["initial"]:
                 state["initial"] = True
                 state["touched"] = reached
@@ -11993,7 +12085,7 @@ class MultiCoinGridController(ControllerBase):
                     completed_buys,
                     next_level,
                 )
-            elif reached and not state["touched"]:
+            elif crossed and not state["touched"]:
                 state["touched"] = True
                 self._record_adaptive_buy_shadow(
                     executor,
@@ -12002,6 +12094,7 @@ class MultiCoinGridController(ControllerBase):
                     completed_buys,
                     next_level,
                 )
+            state["previous_price"] = str(current_price)
 
     def _executor_open_order_cap(self, timestamp: float):
         """Controller hook; disabled unless a specific controller opts in."""
@@ -12980,7 +13073,12 @@ class MultiCoinGridController(ControllerBase):
         return status
 
     # Phase 2.5: Multi-Timeframe Buy Conditions
-    def _check_multi_timeframe_buy_conditions(self, coin: str) -> bool:
+    def _check_multi_timeframe_buy_conditions(
+        self,
+        coin: str,
+        *,
+        fail_open_on_error: bool = True,
+    ) -> bool:
         """
         Phase 2.5: Check if coin meets multi-timeframe buy conditions
 
@@ -13247,8 +13345,9 @@ class MultiCoinGridController(ControllerBase):
             self.logger().error(f"❌ Error checking multi-timeframe buy conditions for {coin}: {e}")
             import traceback
             self.logger().error(traceback.format_exc())
-            # On error, allow (fail open)
-            return True
+            # Live entry keeps its legacy fail-open behaviour. Shadow evaluation
+            # explicitly requests a closed failure path.
+            return fail_open_on_error
 
     def _emergency_reference_price(self, coin: str, trend_price: Decimal) -> Optional[Decimal]:
         """

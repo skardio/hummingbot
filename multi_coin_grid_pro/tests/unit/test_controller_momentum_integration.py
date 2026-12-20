@@ -162,6 +162,42 @@ class TestControllerMomentumIntegration:
         controller._record_entry_reject.assert_not_called()
         controller._handle_parabolic_cooldown.assert_not_called()
 
+    def test_mtf_shadow_evaluation_fail_closes_without_mutating_state(self):
+        from multi_coin_grid_pro.controllers.multi_coin_grid_controller import MultiCoinGridController
+
+        controller = object.__new__(MultiCoinGridController)
+        controller.config = SimpleNamespace(
+            use_multi_timeframe_buy=True,
+        )
+        controller.trend_calculator = MagicMock()
+        controller.trend_calculator.validate_trend.side_effect = RuntimeError("bad data")
+        controller.trend_calculator.get_trend.return_value = SimpleNamespace(
+            candles=[SimpleNamespace()] * 288,
+        )
+        controller._calculate_smart_entry_indicators = MagicMock(
+            side_effect=RuntimeError("bad indicators")
+        )
+        controller.logger = MagicMock()
+        controller._last_detected_regime = "CHOP"
+        controller._entry_reject_counts = {"BEFORE": 1}
+        before = {
+            "regime": controller._last_detected_regime,
+            "rejects": dict(controller._entry_reject_counts),
+            "config": controller.config.__dict__.copy(),
+        }
+
+        protection = controller._check_multi_timeframe_buy("TEST-USDT")
+        conditions = controller._check_multi_timeframe_buy_conditions(
+            "TEST-USDT",
+            fail_open_on_error=False,
+        )
+
+        assert protection is False
+        assert conditions is False
+        assert controller._last_detected_regime == before["regime"]
+        assert controller._entry_reject_counts == before["rejects"]
+        assert controller.config.__dict__ == before["config"]
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

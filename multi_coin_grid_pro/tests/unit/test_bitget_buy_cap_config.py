@@ -79,14 +79,13 @@ def test_controller_hook_scopes_cap_to_new_bitget_usdt_after_activation():
 
 
 def _shadow_executor(buy_count=2):
-    filled_orders = [
+    completed_levels = [
         {
-            "client_order_id": f"buy-{index}",
-            "trade_type": "BUY",
-            "amount": "10",
-            "executed_amount_base": "10",
-            "executed_amount_quote": "10",
-            "last_update_timestamp": 1_800_000_000_000 + index,
+            "id": f"L{index}",
+            "price": str(100 - index * 2),
+            "amount_quote": "10",
+            "active_open_order": f"buy-{index}",
+            "active_close_order": f"sell-{index}",
         }
         for index in range(buy_count)
     ]
@@ -101,12 +100,18 @@ def _shadow_executor(buy_count=2):
             triple_barrier_config=SimpleNamespace(stop_loss=Decimal("0.02")),
         ),
         custom_info={
-            "filled_orders": filled_orders,
+            # GridExecutor normally archives a BUY only after the level's SELL
+            # completes. Live completed BUYs remain in level state.
+            "filled_orders": [],
             "levels_by_state": {
+                "OPEN_ORDER_FILLED": [
+                    {**completed_levels[0], "active_close_order": None}
+                ] if completed_levels else [],
+                "CLOSE_ORDER_PLACED": completed_levels[1:],
                 "NOT_ACTIVE": [
                     {
                         "id": "L3",
-                        "price": "90",
+                        "price": "94",
                         "amount_quote": "10",
                     }
                 ]
@@ -119,6 +124,7 @@ def _shadow_executor(buy_count=2):
             "position_size_quote": Decimal("20"),
             "executed_open_order_count": buy_count,
             "reserved_open_order_count": 0,
+            "executed_open_order_ids": [f"buy-{index}" for index in range(buy_count)],
         },
     )
 
@@ -130,6 +136,7 @@ def _shadow_controller(executor):
         connector_name="bitget",
         use_multi_timeframe_buy=True,
         use_multi_timeframe=True,
+        price_update_interval=30,
         risk_reference_balance=Decimal("200"),
         max_exposure_per_coin_pct=0.5,
         paper_trading=False,
@@ -138,7 +145,7 @@ def _shadow_controller(executor):
     controller._adaptive_buy_shadow_states = {}
     controller.trend_calculator = MagicMock()
     controller.trend_calculator.get_trend.return_value = SimpleNamespace(
-        current_price=Decimal("95"),
+        current_price=Decimal("96"),
         last_updated=1_700_000_000,
         candles=[SimpleNamespace()] * 288,
         trend_score=3.5,
@@ -206,6 +213,10 @@ def test_adaptive_buy_shadow_is_read_only_and_cap_is_not_a_risk_block():
     assert snapshot.outcome == "HYPOTHETICAL_ALLOW"
     assert snapshot.strategy["hard_cap_would_block"] is True
     assert snapshot.strategy["hard_cap_reason_code"] == "HARD_BUY_CAP_2"
+    assert snapshot.strategy["completed_buy_count"] == 2
+    assert snapshot.strategy["position"]["executed_quote"] == "20"
+    assert snapshot.strategy["position"]["incremental_exposure_quote"] == "0"
+    assert snapshot.strategy["position"]["projected_pair_exposure"] == "40"
     assert executor.custom_info == original
     controller._evaluate_smart_entry_v2.assert_called_once_with(
         "TEST-USDT",
@@ -213,6 +224,116 @@ def test_adaptive_buy_shadow_is_read_only_and_cap_is_not_a_risk_block():
         order_size_quote=10.0,
     )
     controller.actions_queue.put_nowait.assert_not_called()
+    controller._check_multi_timeframe_buy_conditions.assert_called_once_with(
+        "TEST-USDT",
+        fail_open_on_error=False,
+    )
+
+
+def test_adaptive_shadow_does_not_count_partial_buy_as_complete():
+    executor = _shadow_executor()
+    executor.custom_info["levels_by_state"]["OPEN_ORDER_PLACED"] = [{
+        "id": "L2",
+        "price": "96",
+        "amount_quote": "10",
+        "active_open_order": "partial-buy",
+        "active_close_order": None,
+    }]
+    executor.custom_info["executed_open_order_ids"].append("partial-buy")
+    controller = _shadow_controller(executor)
+
+    completed = controller._completed_buy_orders(executor)
+
+    assert {item["client_order_id"] for item in completed} == {"buy-0", "buy-1"}
+
+
+def test_adaptive_shadow_deduplicates_live_levels_and_archived_buy_orders():
+    executor = _shadow_executor()
+    executor.custom_info["filled_orders"] = [{
+        "client_order_id": "buy-0",
+        "trade_type": "BUY",
+        "amount": "10",
+        "executed_amount_base": "10",
+        "executed_amount_quote": "10",
+        "price": "100",
+        "last_update_timestamp": 1_800_000_000_000,
+    }]
+
+    completed = SpotGridBitgetController._completed_buy_orders(executor)
+
+    assert len(completed) == 2
+    assert {item["client_order_id"] for item in completed} == {"buy-0", "buy-1"}
+
+
+def test_adaptive_shadow_rechecks_stable_level_after_downward_crossing():
+    executor = _shadow_executor()
+    controller = _shadow_controller(executor)
+
+    controller._run_adaptive_buy_shadow()
+    controller.trend_calculator.get_trend.return_value.current_price = Decimal("93")
+    controller._run_adaptive_buy_shadow()
+
+    assert controller.decision_logger.log.call_count == 2
+    snapshots = [
+        call.args[0]
+        for call in controller.decision_logger.log.call_args_list
+    ]
+    assert snapshots[0].strategy["next_level_id"] == "L3"
+    assert snapshots[1].strategy["next_level_id"] == "L3"
+    assert snapshots[1].strategy["trigger"] == "NEXT_LEVEL_TOUCHED"
+
+
+@pytest.mark.parametrize("reason_code", [
+    "DATA_INSUFFICIENT",
+    "DATA_UNAVAILABLE",
+    "EVALUATION_ERROR",
+])
+def test_adaptive_shadow_data_errors_never_allow(reason_code):
+    executor = _shadow_executor()
+    controller = _shadow_controller(executor)
+    controller._evaluate_smart_entry_v2.return_value = {
+        "allowed": False,
+        "reason_code": reason_code,
+        "reason": reason_code,
+        "trace": None,
+        "indicators": None,
+    }
+
+    controller._run_adaptive_buy_shadow()
+
+    snapshot = controller.decision_logger.create_snapshot.return_value
+    assert snapshot.outcome == "DATA_UNAVAILABLE"
+    assert reason_code in snapshot.strategy["data_missing"]
+
+
+def test_adaptive_shadow_blocks_stale_trend_even_if_smart_entry_allows():
+    executor = _shadow_executor()
+    controller = _shadow_controller(executor)
+    controller.trend_calculator.get_trend.return_value.last_updated -= 91
+
+    controller._run_adaptive_buy_shadow()
+
+    snapshot = controller.decision_logger.create_snapshot.return_value
+    assert snapshot.outcome == "DATA_UNAVAILABLE"
+    assert "TREND_STALE" in snapshot.strategy["data_missing"]
+
+
+def test_adaptive_shadow_missing_smart_entry_metrics_never_allow():
+    executor = _shadow_executor()
+    controller = _shadow_controller(executor)
+    controller._evaluate_smart_entry_v2.return_value = {
+        "allowed": True,
+        "reason_code": "SMART_ENTRY_OK",
+        "reason": "allowed without metrics",
+        "trace": None,
+        "indicators": None,
+    }
+
+    controller._run_adaptive_buy_shadow()
+
+    snapshot = controller.decision_logger.create_snapshot.return_value
+    assert snapshot.outcome == "DATA_UNAVAILABLE"
+    assert "SMART_ENTRY_DATA_UNAVAILABLE" in snapshot.strategy["data_missing"]
 
 
 def test_adaptive_buy_shadow_does_not_invent_a_buy4_under_cap2():
