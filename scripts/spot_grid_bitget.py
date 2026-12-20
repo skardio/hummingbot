@@ -109,17 +109,20 @@ class BitgetSpotGridStrategy(MultiCoinGridStrategyV2):
             quote_asset = config.quote_asset
 
         # For paper trading: pass common trading pairs so order books are initialized
+        market_regime = yaml_config.get("market_regime", {})
+        seed_pair = market_regime.get("btc_symbol") if isinstance(market_regime, dict) else None
+        if not seed_pair:
+            raise ValueError(
+                "Bitget trading requires market_regime.btc_symbol as the bootstrap pair"
+            )
+
         if paper_trading:
-            market_regime = yaml_config.get("market_regime", {})
-            seed_pair = market_regime.get("btc_symbol") if isinstance(market_regime, dict) else None
-            if not seed_pair:
-                raise ValueError(
-                    "Bitget paper trading requires market_regime.btc_symbol as the bootstrap pair"
-                )
             cls.markets = {connector_name: {seed_pair}}
         else:
-            # Live trading: only pass quote asset (connector will discover pairs dynamically)
-            cls.markets = {connector_name: {quote_asset}}
+            # TradingCore treats initialized connector values as trading pairs and
+            # splits each one into base/quote. Bootstrap with one valid market;
+            # the controller still discovers the remaining quote pairs dynamically.
+            cls.markets = {connector_name: {seed_pair}}
 
 
 def create_strategy(connectors: Dict[str, ConnectorBase]) -> BitgetSpotGridStrategy:

@@ -189,12 +189,29 @@ def test_bitget_paper_seed_pairs_are_current_and_bounded(monkeypatch, tmp_path):
     assert set(BitgetSpotGridStrategy.markets["bitget_paper_trade"]) == expected
 
 
-def test_bitget_paper_bootstrap_requires_configured_live_symbol(monkeypatch, tmp_path):
+def test_bitget_live_bootstraps_with_a_valid_trading_pair(monkeypatch, tmp_path):
     raw = launcher.load_yaml(launcher.GRID_CONFIG_SOURCE)
-    raw["paper_trading"] = True
-    raw["connector_name"] = "bitget_paper_trade"
+    raw["paper_trading"] = False
+    raw["connector_name"] = "bitget"
+    config_path = tmp_path / "live.yaml"
+    launcher.write_yaml(config_path, raw)
+    monkeypatch.setenv("MULTI_COIN_GRID_CONFIG_FILE", str(config_path))
+
+    BitgetSpotGridStrategy.init_markets()
+
+    assert set(BitgetSpotGridStrategy.markets["bitget"]) == {"BTC-USDT"}
+    for pair in BitgetSpotGridStrategy.markets["bitget"]:
+        base, quote = pair.split("-")
+        assert (base, quote) == ("BTC", "USDT")
+
+
+@pytest.mark.parametrize("paper_trading", [False, True])
+def test_bitget_bootstrap_requires_configured_live_symbol(monkeypatch, tmp_path, paper_trading):
+    raw = launcher.load_yaml(launcher.GRID_CONFIG_SOURCE)
+    raw["paper_trading"] = paper_trading
+    raw["connector_name"] = "bitget_paper_trade" if paper_trading else "bitget"
     raw["market_regime"].pop("btc_symbol")
-    config_path = tmp_path / "paper-no-seed.yaml"
+    config_path = tmp_path / "no-seed.yaml"
     launcher.write_yaml(config_path, raw)
     monkeypatch.setenv("MULTI_COIN_GRID_CONFIG_FILE", str(config_path))
 

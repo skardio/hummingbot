@@ -11,7 +11,7 @@ controller_name: spot_grid_bitget
 max_executed_buy_orders_per_executor: 2
 buy_cap_activation_timestamp_utc: "2026-12-20T00:42:36+00:00"
 buy_cap_config_version: bitget-buy-cap-v2
-adaptive_buy_shadow_mode: false
+adaptive_buy_shadow_mode: true
 decision_telemetry_enabled: true
 decision_telemetry_queue_size: 1000
 decision_telemetry_retention_days: 90
