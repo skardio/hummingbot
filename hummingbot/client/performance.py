@@ -69,6 +69,7 @@ class PerformanceMetrics:
     fee_valuation_available: bool = True
     fee_data_available: bool = True
     fee_data_status: str = "AVAILABLE"
+    balance_reconstruction_available: bool = True
 
     def __init__(self):
         # fees is a dictionary of token and total fee amount paid in that token.
@@ -78,6 +79,7 @@ class PerformanceMetrics:
         self.fee_valuation_available = True
         self.fee_data_available = True
         self.fee_data_status = "AVAILABLE"
+        self.balance_reconstruction_available = True
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -576,6 +578,7 @@ class PerformanceMetrics:
             self.net_base_received = self.b_vol_base - self.buy_base_fee_amount
             self.start_base_bal = self.cur_base_bal - self.net_base_mutation
             self.start_quote_bal = self.cur_quote_bal - self.net_quote_mutation
+            self.balance_reconstruction_available = self.fee_data_available
 
         if (
             not self.valuation_available

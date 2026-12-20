@@ -4,7 +4,7 @@ import unittest
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Awaitable
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from hummingbot.client.command.history_command import HistoryCommand
 from hummingbot.client.performance import PerformanceMetrics
@@ -499,6 +499,14 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
         self.assertEqual(metrics.start_quote_bal, Decimal("100"))
         self.assertEqual(metrics.total_pnl, Decimal("-0.300384774"))
 
+        history = SimpleNamespace(notify=MagicMock())
+        HistoryCommand.report_performance_by_market(
+            history, "bitget", "EDGE-USDT", metrics, precision=8
+        )
+        rendered = history.notify.call_args.args[0]
+        self.assertIn("EDGE                         0  0.00848000  0.00848000", rendered)
+        self.assertIn("USDT              100.00000000 99.69787937 -0.30212063", rendered)
+
     def test_edge_open_position_reconstructs_non_negative_start_balances(self):
         connector = self.connector("EDGE-USDT", Decimal("0.2059"), exchange="bitget")
 
@@ -728,6 +736,17 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
         self.assertEqual(metrics.valuation_status, "FEE_DATA_UNAVAILABLE")
         self.assertIsNone(metrics.total_pnl)
 
+        history = SimpleNamespace(notify=MagicMock())
+        HistoryCommand.report_performance_by_market(
+            history, "bitget", "EDGE-USDT", metrics, precision=8
+        )
+        rendered = history.notify.call_args.args[0]
+        self.assertIn("N/A (FEE_DATA_UNAVAILABLE)", rendered)
+        self.assertIn("50.69925000", rendered)
+        self.assertIn("989.40340000", rendered)
+        self.assertNotIn("-0.05075", rendered)
+        self.assertNotIn("-0.05075000", rendered)
+
     def test_history_rendering_marks_price_unavailable(self):
         metrics = PerformanceMetrics()
         metrics.valuation_available = False
@@ -748,6 +767,55 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
         rendered = history.notify.call_args.args[0]
         self.assertIn("PRICE_UNAVAILABLE", rendered)
         self.assertNotIn("-7.33", rendered)
+
+    @patch(
+        "hummingbot.client.command.history_command.PerformanceMetrics.create",
+        new_callable=AsyncMock,
+    )
+    def test_aggregated_history_propagates_fee_data_unavailable(
+        self, create_metrics_mock
+    ):
+        trades = [
+            self.edge_buy_fill(),
+            self.edge_buy_fill(),
+        ]
+        trades[1].symbol = "TRUST-USDT"
+        trades[1].base_asset = "TRUST"
+        history = SimpleNamespace(
+            client_config_map=SimpleNamespace(
+                commands_timeout=SimpleNamespace(
+                    other_commands_timeout=1
+                )
+            ),
+            trading_core=SimpleNamespace(
+                get_current_balances=AsyncMock(return_value={}),
+                connector_manager=SimpleNamespace(connectors={}),
+                strategy=MagicMock(),
+            ),
+            notify=MagicMock(),
+            report_header=MagicMock(),
+            report_performance_by_market=MagicMock(),
+        )
+        create_metrics_mock.side_effect = [
+            MagicMock(return_pct=None, valuation_status="FEE_DATA_UNAVAILABLE"),
+            MagicMock(return_pct=Decimal("0.01"), valuation_status="AVAILABLE"),
+        ]
+
+        result = self.async_run_with_timeout(
+            HistoryCommand.history_report(
+                history,
+                start_time=0,
+                trades=trades,
+                precision=8,
+                display_report=True,
+            )
+        )
+
+        self.assertIsNone(result)
+        self.assertIn(
+            "Averaged Return = N/A (FEE_DATA_UNAVAILABLE)",
+            history.notify.call_args.args[0],
+        )
 
     @patch('hummingbot.client.performance.PerformanceMetrics._is_trade_fill')
     def test_performance_metrics_for_derivatives(self, is_trade_fill_mock):

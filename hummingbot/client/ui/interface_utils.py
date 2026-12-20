@@ -72,6 +72,7 @@ async def start_trade_monitor(trade_monitor):
                         if len(trades) > 0:
                             return_pcts = []
                             pnls = []
+                            valuation_statuses = []
                             market_info: Set[Tuple[str, str]] = set((t.market, t.symbol) for t in trades)
                             for market, symbol in market_info:
                                 cur_trades = [t for t in trades if t.market == market and t.symbol == symbol]
@@ -86,6 +87,7 @@ async def start_trade_monitor(trade_monitor):
                                 )
                                 return_pcts.append(perf.return_pct)
                                 pnls.append(perf.total_pnl)
+                                valuation_statuses.append(perf.valuation_status)
                             valuation_unavailable = any(
                                 perf is None for perf in return_pcts + pnls
                             )
@@ -98,14 +100,22 @@ async def start_trade_monitor(trade_monitor):
                                 )
                             )
                             quote_assets = set(t.symbol.split("-")[1] for t in trades)
+                            unavailable_status = next(
+                                (
+                                    value
+                                    for value in valuation_statuses
+                                    if value != "AVAILABLE"
+                                ),
+                                "PRICE_UNAVAILABLE",
+                            )
                             if valuation_unavailable:
-                                total_pnls = "N/A (PRICE_UNAVAILABLE)"
+                                total_pnls = f"N/A ({unavailable_status})"
                             elif len(quote_assets) == 1:
                                 total_pnls = f"{PerformanceMetrics.smart_round(sum(pnls))} {list(quote_assets)[0]}"
                             else:
                                 total_pnls = "N/A"
                             return_display = (
-                                "N/A (PRICE_UNAVAILABLE)"
+                                f"N/A ({unavailable_status})"
                                 if avg_return is None else f"{avg_return:.2%}"
                             )
                             trade_monitor.log(f"Trades: {len(trades)}, Total P&L: {total_pnls}, "

@@ -72,6 +72,7 @@ class HistoryCommand:
         if display_report:
             self.report_header(start_time)
         return_pcts = []
+        valuation_statuses = []
         for market, symbol in market_info:
             cur_trades = [t for t in trades if t.market == market and t.symbol == symbol]
             network_timeout = float(self.client_config_map.commands_timeout.other_commands_timeout)
@@ -93,13 +94,18 @@ class HistoryCommand:
             if display_report:
                 self.report_performance_by_market(market, symbol, perf, precision)
             return_pcts.append(perf.return_pct)
+            valuation_statuses.append(perf.valuation_status)
         if any(value is None for value in return_pcts):
             avg_return = None
         else:
             avg_return = sum(return_pcts) / len(return_pcts) if return_pcts else s_decimal_0
         if display_report and len(return_pcts) > 1:
             if avg_return is None:
-                self.notify("\nAveraged Return = N/A (PRICE_UNAVAILABLE)")
+                status = next(
+                    (value for value in valuation_statuses if value != "AVAILABLE"),
+                    "PRICE_UNAVAILABLE",
+                )
+                self.notify(f"\nAveraged Return = N/A ({status})")
             else:
                 self.notify(f"\nAveraged Return = {avg_return:.2%}")
         return avg_return
@@ -120,6 +126,10 @@ class HistoryCommand:
                                      trading_pair: str,
                                      perf: PerformanceMetrics,
                                      precision: int):
+        def display_decimal(value: Decimal):
+            rounded = PerformanceMetrics.smart_round(value, precision)
+            return "0" if rounded == 0 else rounded
+
         lines = []
         base, quote = trading_pair.split("-")
         lines.extend(
@@ -146,16 +156,36 @@ class HistoryCommand:
         lines.extend(["", "  Trades:"] + ["    " + line for line in trades_df.to_string(index=False).split("\n")])
 
         assets_columns = ["", "start", "current", "change"]
+        is_derivative = market in AllConnectorSettings.get_derivative_names()
+        spot_balances_available = perf.balance_reconstruction_available or is_derivative
+        spot_balance_status = (
+            perf.valuation_status
+            if perf.valuation_status != "AVAILABLE"
+            else perf.fee_data_status
+        )
+        base_start = display_decimal(perf.start_base_bal)
+        base_change = display_decimal(
+            perf.net_base_mutation if not is_derivative else perf.tot_vol_base
+        )
+        quote_start = display_decimal(perf.start_quote_bal)
+        quote_change = display_decimal(
+            perf.net_quote_mutation if not is_derivative else perf.tot_vol_quote
+        )
+        if not spot_balances_available:
+            base_start = f"N/A ({spot_balance_status})"
+            base_change = f"N/A ({spot_balance_status})"
+            quote_start = f"N/A ({spot_balance_status})"
+            quote_change = f"N/A ({spot_balance_status})"
         assets_data = [
-            [f"{base:<17}", "-", "-", "-"] if market in AllConnectorSettings.get_derivative_names() else  # No base asset for derivatives because they are margined
+            [f"{base:<17}", "-", "-", "-"] if is_derivative else
             [f"{base:<17}",
-             PerformanceMetrics.smart_round(perf.start_base_bal, precision),
-             PerformanceMetrics.smart_round(perf.cur_base_bal, precision),
-             PerformanceMetrics.smart_round(perf.tot_vol_base, precision)],
+             base_start,
+             display_decimal(perf.cur_base_bal),
+             base_change],
             [f"{quote:<17}",
-             PerformanceMetrics.smart_round(perf.start_quote_bal, precision),
-             PerformanceMetrics.smart_round(perf.cur_quote_bal, precision),
-             PerformanceMetrics.smart_round(perf.tot_vol_quote, precision)],
+             quote_start,
+             display_decimal(perf.cur_quote_bal),
+             quote_change],
             [f"{trading_pair + ' price':<17}",
              PerformanceMetrics.smart_round(perf.start_price),
              PerformanceMetrics.smart_round(perf.cur_price)

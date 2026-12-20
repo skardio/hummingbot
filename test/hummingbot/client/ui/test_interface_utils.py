@@ -151,7 +151,11 @@ class InterfaceUtilsTest(unittest.TestCase):
             MagicMock(market="bitget", symbol="EDGE-USDT")
         ]
         mock_app.trading_core.get_current_balances = AsyncMock()
-        mock_perf.return_value = MagicMock(return_pct=None, total_pnl=None)
+        mock_perf.return_value = MagicMock(
+            return_pct=None,
+            total_pnl=None,
+            valuation_status="PRICE_UNAVAILABLE",
+        )
         mock_sleep.side_effect = asyncio.CancelledError()
 
         with self.assertRaises(asyncio.CancelledError):
@@ -160,6 +164,38 @@ class InterfaceUtilsTest(unittest.TestCase):
         self.assertEqual(
             "Trades: 1, Total P&L: N/A (PRICE_UNAVAILABLE), "
             "Return %: N/A (PRICE_UNAVAILABLE)",
+            mock_result.log.call_args_list[1].args[0],
+        )
+
+    @patch("hummingbot.client.ui.interface_utils._sleep", new_callable=AsyncMock)
+    @patch("hummingbot.client.ui.interface_utils.PerformanceMetrics.create", new_callable=AsyncMock)
+    @patch("hummingbot.client.hummingbot_application.HummingbotApplication")
+    def test_start_trade_monitor_reports_fee_data_unavailable(
+        self, mock_hb_app, mock_perf, mock_sleep
+    ):
+        mock_result = MagicMock()
+        mock_app = mock_hb_app.main_application()
+        mock_app.trading_core._strategy_running = True
+        mock_app.trading_core.strategy = MagicMock()
+        mock_app.trading_core.markets = {"a": MagicMock(ready=True)}
+        mock_app.trading_core.trade_fill_db = MagicMock()
+        mock_app._get_trades_from_session.return_value = [
+            MagicMock(market="bitget", symbol="EDGE-USDT")
+        ]
+        mock_app.trading_core.get_current_balances = AsyncMock()
+        mock_perf.return_value = MagicMock(
+            return_pct=None,
+            total_pnl=None,
+            valuation_status="FEE_DATA_UNAVAILABLE",
+        )
+        mock_sleep.side_effect = asyncio.CancelledError()
+
+        with self.assertRaises(asyncio.CancelledError):
+            self.async_run_with_timeout(start_trade_monitor(mock_result))
+
+        self.assertEqual(
+            "Trades: 1, Total P&L: N/A (FEE_DATA_UNAVAILABLE), "
+            "Return %: N/A (FEE_DATA_UNAVAILABLE)",
             mock_result.log.call_args_list[1].args[0],
         )
 
