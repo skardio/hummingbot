@@ -467,6 +467,7 @@ class SmartEntryFilter:
         vwap_dev_pct: float,
         accel_5m_pct: Optional[float],
         accel_15m_pct: Optional[float],
+        side_effect_free: bool = False,
     ) -> Tuple[bool, str]:
         """
         Parabolic blow-off top detector ported to SmartEntry v2.
@@ -513,7 +514,8 @@ class SmartEntryFilter:
             and accel_5m_pct >= accel_5m_threshold
             and accel_15m_pct >= accel_15m_threshold
         ):
-            self._parabolic_cooldowns[symbol] = now + cooldown_sec
+            if not side_effect_free:
+                self._parabolic_cooldowns[symbol] = now + cooldown_sec
             reason = (
                 f"PARABOLIC_DETECTED "
                 f"(dev={vwap_dev_pct:.1f}%>={dev_threshold}%, "
@@ -545,6 +547,7 @@ class SmartEntryFilter:
         accel_5m_pct: Optional[float] = None,  # EPIC v3.4 Story 6
         accel_15m_pct: Optional[float] = None,  # EPIC v3.4 Story 6
         regime: str = "CHOP",  # EPIC v3.4 Story 6
+        side_effect_free: bool = False,
     ) -> Tuple[bool, str, Optional[PairDecisionTrace]]:
         """
         Check if entry is allowed for this symbol based on indicators
@@ -770,6 +773,7 @@ class SmartEntryFilter:
             vwap_dev_pct=vwap_dev,
             accel_5m_pct=accel_5m_pct,
             accel_15m_pct=accel_15m_pct,
+            side_effect_free=side_effect_free,
         )
         if not parabolic_ok:
             trace.finalize(

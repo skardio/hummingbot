@@ -65,6 +65,7 @@ class SpotGridBitgetConfig(MultiCoinGridConfig):
     max_executed_buy_orders_per_executor: int = Field(default=4, ge=1, le=100)
     buy_cap_activation_timestamp_utc: Optional[str] = Field(default=None)
     buy_cap_config_version: str = Field(default="bitget-buy-cap-v1", max_length=64)
+    adaptive_buy_shadow_mode: bool = Field(default=False)
     decision_telemetry_enabled: bool = Field(default=True)
     decision_telemetry_queue_size: int = Field(default=1000, ge=10, le=100000)
     decision_telemetry_retention_days: int = Field(default=90, ge=1, le=3650)

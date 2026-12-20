@@ -526,6 +526,7 @@ class MultiCoinGridController(ControllerBase):
         # Phase 1C: Correlation tracking (for observability)
         self._last_smart_entry_trace = None  # Stores last trace for correlation_id propagation
         self._last_entry_indicators: Dict[str, Any] = {}  # AI-F1: cached indicators per symbol
+        self._adaptive_buy_shadow_states: Dict[str, Dict[str, Any]] = {}
 
         # PHASE 1 FIX #2 & #3: Drawdown tracking
         max_daily_loss_eur = getattr(config, 'max_daily_loss_eur', None)
@@ -4332,6 +4333,10 @@ class MultiCoinGridController(ControllerBase):
         self._entry_gate_tick = getattr(self, "_entry_gate_tick", 0) + 1
         self._sync_risk_state()
         self._reconcile_stale_exposure()
+        try:
+            self._run_adaptive_buy_shadow()
+        except Exception as exc:
+            self.logger().error("Adaptive BUY shadow evaluation failed (non-trading): %s", exc)
 
         # US-005: Check professional exit signals (ATR-based stops, time stops, profit locks)
         exit_actions = self._check_professional_exit_signals()
@@ -10198,19 +10203,36 @@ class MultiCoinGridController(ControllerBase):
             ratio = 0.0
         return max(0.0, min(1.0, 1.0 - min(ratio, 1.0)))
 
-    def _check_smart_entry_v2(self, symbol: str) -> bool:
+    def _evaluate_smart_entry_v2(
+        self,
+        symbol: str,
+        *,
+        side_effect_free: bool = False,
+        order_size_quote: Optional[float] = None,
+    ) -> dict:
         """
-        Check entry permission using SmartEntry v2.0 (with coin profiles)
+        Evaluate SmartEntry v2.0 without requiring it to mutate live decision state.
 
-        Returns:
-            True if entry allowed, False if blocked
+        The normal entry path uses the default side_effect_free=False. Shadow-mode
+        callers can reuse the exact filter while preserving caches, cooldowns and
+        traces used by live entry decisions.
         """
         # Get trend data
         trend = self.trend_calculator.get_trend(symbol)
         if not trend or not trend.candles or len(trend.candles) < 14:
-            self.logger().warning(
-                f"🧠 {symbol}: Insufficient candle data for SmartEntry v2 ({len(trend.candles) if trend and trend.candles else 0} candles)")  # noqa: E501
-            return False
+            reason = (
+                f"🧠 {symbol}: Insufficient candle data for SmartEntry v2 "
+                f"({len(trend.candles) if trend and trend.candles else 0} candles)"
+            )
+            if not side_effect_free:
+                self.logger().warning(reason)
+            return {
+                "allowed": False,
+                "reason_code": "DATA_INSUFFICIENT",
+                "reason": reason,
+                "trace": None,
+                "indicators": None,
+            }
 
         try:
             # Calculate indicators for v2.0 (uses core.models.CandleIndicators)
@@ -10218,7 +10240,13 @@ class MultiCoinGridController(ControllerBase):
 
             indicators_legacy = self._calculate_smart_entry_indicators(symbol, trend)
             if not indicators_legacy:
-                return False
+                return {
+                    "allowed": False,
+                    "reason_code": "DATA_INSUFFICIENT",
+                    "reason": f"🧠 {symbol}: SmartEntry indicators unavailable",
+                    "trace": None,
+                    "indicators": None,
+                }
 
             # Convert to v2.0 format
             indicators_v2 = CandleIndicatorsV2(
@@ -10237,15 +10265,23 @@ class MultiCoinGridController(ControllerBase):
             if indicators_v2.atr_pct is not None and indicators_v2.atr_pct > 0:
                 atr_ok, atr_msg = self._check_atr_fee_gate(symbol, float(indicators_v2.atr_pct))
                 if not atr_ok:
-                    self.logger().warning(atr_msg)
-                    return False
+                    if not side_effect_free:
+                        self.logger().warning(atr_msg)
+                    return {
+                        "allowed": False,
+                        "reason_code": "RISK_ATR_FEE_EDGE",
+                        "reason": atr_msg,
+                        "trace": None,
+                        "indicators": indicators_v2,
+                    }
 
             # Story 6 Part 2: Calculate momentum metrics
             momentum_metrics = self.momentum_service.calculate_metrics(
                 symbol=symbol,
                 current_price=float(indicators_v2.price),
                 current_vwap=float(indicators_v2.vwap) if indicators_v2.vwap else None,
-                candles=trend.candles
+                candles=trend.candles,
+                side_effect_free=side_effect_free,
             )
 
             # Extract momentum parameters
@@ -10257,9 +10293,9 @@ class MultiCoinGridController(ControllerBase):
             regime = self._last_detected_regime if self._last_detected_regime else 'CHOP'
 
             # Check with v2.0 filter (with trace)
-            order_size_eur = None
+            order_size_eur = order_size_quote
             total_amount_quote = getattr(self.config, 'total_amount_quote', None)
-            if total_amount_quote:
+            if order_size_eur is None and total_amount_quote:
                 try:
                     per_coin_capital = Decimal(str(total_amount_quote)) / \
                         Decimal(str(max(1, self.max_simultaneous_coins)))
@@ -10280,46 +10316,67 @@ class MultiCoinGridController(ControllerBase):
                 accel_5m_pct=accel_5m_pct,
                 accel_15m_pct=accel_15m_pct,
                 regime=regime,
+                side_effect_free=side_effect_free,
             )
 
             # Story 10: Check parabolic cooldown AFTER smart_entry (parabolic check happens inside)
             # If parabolic was detected, smart_entry will have added to session blacklist
             # We need to persist it if cooldown_persist is enabled
-            if not allowed and "PARABOLIC" in reason and self.cooldown_store:
+            if not side_effect_free and not allowed and "PARABOLIC" in reason and self.cooldown_store:
                 self._handle_parabolic_cooldown(symbol, reason)
 
-            # AI-F1: Store indicators for decision logging
-            self._last_entry_indicators[symbol] = {
-                "rsi": indicators_v2.rsi_14,
-                "atr_pct": indicators_v2.atr_pct,
-                "wick_ratio": indicators_v2.wick_ratio,
-                "change_5m_pct": indicators_v2.change_5m_pct,
-                "vwap_deviation_pct": (
-                    float((indicators_v2.price - indicators_v2.vwap) / indicators_v2.vwap * 100)
-                    if indicators_v2.vwap and indicators_v2.vwap != 0 else None
-                ),
+            if not side_effect_free:
+                # AI-F1: Store indicators for decision logging
+                self._last_entry_indicators[symbol] = {
+                    "rsi": indicators_v2.rsi_14,
+                    "atr_pct": indicators_v2.atr_pct,
+                    "wick_ratio": indicators_v2.wick_ratio,
+                    "change_5m_pct": indicators_v2.change_5m_pct,
+                    "vwap_deviation_pct": (
+                        float((indicators_v2.price - indicators_v2.vwap) / indicators_v2.vwap * 100)
+                        if indicators_v2.vwap and indicators_v2.vwap != 0 else None
+                    ),
+                }
+
+                # Fix #1: Store trace for correlation_id propagation to MTF
+                self._last_smart_entry_trace = trace
+
+                # Log decision trace
+                self._log_decision_trace(trace)
+
+                if allowed:
+                    self.logger().info(reason)
+                else:
+                    self.logger().warning(reason)
+                    logger.warning("[SMART_ENTRY_REJECT] %s", reason)
+                    self._record_entry_reject("SMART_ENTRY_V2")
+
+            return {
+                "allowed": bool(allowed),
+                "reason_code": getattr(trace, "reason_code", None),
+                "reason": reason,
+                "trace": trace,
+                "indicators": indicators_v2,
+                "grid_score": self._get_cached_grid_score(symbol),
             }
 
-            # Fix #1: Store trace for correlation_id propagation to MTF
-            self._last_smart_entry_trace = trace
-
-            # Log decision trace
-            self._log_decision_trace(trace)
-
-            if allowed:
-                self.logger().info(reason)
-            else:
-                self.logger().warning(reason)
-                logger.warning("[SMART_ENTRY_REJECT] %s", reason)
-                self._record_entry_reject("SMART_ENTRY_V2")
-
-            return allowed
-
         except Exception as e:
-            self.logger().error(f"🧠 Error in SmartEntry v2 for {symbol}: {e}")
-            import traceback
-            self.logger().error(traceback.format_exc())
-            return False
+            reason = f"🧠 Error in SmartEntry v2 for {symbol}: {e}"
+            if not side_effect_free:
+                self.logger().error(reason)
+                import traceback
+                self.logger().error(traceback.format_exc())
+            return {
+                "allowed": False,
+                "reason_code": "EVALUATION_ERROR",
+                "reason": reason,
+                "trace": None,
+                "indicators": None,
+            }
+
+    def _check_smart_entry_v2(self, symbol: str) -> bool:
+        """Check SmartEntry v2.0 through the existing stateful live-entry path."""
+        return bool(self._evaluate_smart_entry_v2(symbol)["allowed"])
 
     def _check_smart_entry_legacy(self, symbol: str) -> bool:
         """
@@ -11613,6 +11670,338 @@ class MultiCoinGridController(ControllerBase):
                     "atr_consist": round(gs.atr_consistency, 4),
                 }
         return None
+
+    @staticmethod
+    def _completed_buy_orders(executor: ExecutorInfo) -> List[dict]:
+        """Return distinct fully executed BUY orders owned by an executor."""
+        completed: Dict[str, dict] = {}
+        for payload in executor.custom_info.get("filled_orders") or []:
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("trade_type", "")).upper() != "BUY":
+                continue
+            order_id = str(payload.get("client_order_id") or "")
+            if not order_id or order_id in completed:
+                continue
+            try:
+                amount = Decimal(str(payload.get("amount") or 0))
+                executed = Decimal(str(payload.get("executed_amount_base") or 0))
+            except (TypeError, ValueError, ArithmeticError):
+                continue
+            if amount > 0 and executed >= amount:
+                completed[order_id] = payload
+        return list(completed.values())
+
+    @staticmethod
+    def _next_inactive_buy_level(executor: ExecutorInfo, current_price: Decimal) -> Optional[dict]:
+        """Select the next unplaced lower BUY level without changing executor state."""
+        levels = executor.custom_info.get("levels_by_state") or {}
+        inactive = levels.get("NOT_ACTIVE") or []
+        candidates = []
+        for level in inactive:
+            try:
+                price = Decimal(str(level.get("price")))
+            except (TypeError, ValueError, ArithmeticError):
+                continue
+            if price > 0 and price <= current_price:
+                candidates.append((current_price - price, price, level))
+        if not candidates:
+            return None
+        _, _, level = min(candidates, key=lambda item: (item[0], item[1]))
+        return level
+
+    def _record_adaptive_buy_shadow(
+        self,
+        executor: ExecutorInfo,
+        symbol: str,
+        trigger: str,
+        completed_buys: List[dict],
+        next_level: dict,
+    ) -> None:
+        """Evaluate one hypothetical BUY without producing executor actions."""
+        trend = self.trend_calculator.get_trend(symbol) if self.trend_calculator else None
+        now = self.market_data_provider.time()
+        current_price = Decimal(str(getattr(trend, "current_price", 0) or 0))
+        if current_price <= 0:
+            current_price = Decimal(str(executor.custom_info.get("break_even_price") or 0))
+
+        data_missing: List[str] = []
+        if not trend:
+            data_missing.append("TREND_UNAVAILABLE")
+        elif not getattr(trend, "candles", None):
+            data_missing.append("CANDLES_UNAVAILABLE")
+
+        freshness = None
+        if self.staleness_guard is not None:
+            freshness = self.staleness_guard.is_data_fresh(
+                symbol,
+                require_price=True,
+                require_orderbook=True,
+            )
+            if not freshness.is_fresh:
+                data_missing.append(f"STALE_{freshness.reason.value.upper()}")
+        else:
+            data_missing.append("FRESHNESS_GUARD_UNAVAILABLE")
+
+        regime = getattr(self, "_last_detected_regime", None)
+        if not regime:
+            data_missing.append("REGIME_UNAVAILABLE")
+
+        candles = list(getattr(trend, "candles", []) or [])
+        current_grid_score = None
+        if self.grid_suitability_scorer and candles:
+            grid_score = self.grid_suitability_scorer.score_coin(symbol, candles)
+            if grid_score is not None:
+                current_grid_score = {
+                    "composite": round(grid_score.score, 4),
+                    "range_eff": round(grid_score.range_efficiency, 4),
+                    "mean_rev": round(grid_score.mean_reversion, 4),
+                    "bounce": round(grid_score.bounce_rate, 4),
+                    "atr_consist": round(grid_score.atr_consistency, 4),
+                    "minimum": float(self.grid_suitability_scorer.min_grid_score),
+                }
+            else:
+                data_missing.append("GRID_SCORE_INSUFFICIENT_CANDLES")
+
+        next_level_notional = Decimal(str(next_level.get("amount_quote") or 0))
+        smart_entry = {
+            "allowed": False,
+            "reason_code": "DATA_UNAVAILABLE",
+            "reason": "SmartEntry not evaluated",
+            "trace": None,
+            "indicators": None,
+        }
+        mtf_protection = None
+        mtf_conditions = None
+        if not data_missing:
+            smart_entry = self._evaluate_smart_entry_v2(
+                symbol,
+                side_effect_free=True,
+                order_size_quote=float(next_level_notional),
+            )
+            if getattr(self.config, "use_multi_timeframe_buy", False):
+                if len(candles) < 288:
+                    data_missing.append("MTF_INSUFFICIENT_CANDLES")
+                else:
+                    mtf_protection = self._check_multi_timeframe_buy(symbol)
+            if getattr(self.config, "use_multi_timeframe", False):
+                mtf_conditions = self._check_multi_timeframe_buy_conditions(symbol)
+
+        executed_quote = sum(
+            (Decimal(str(order.get("executed_amount_quote") or 0)) for order in completed_buys),
+            Decimal("0"),
+        )
+        projected_quote = executed_quote + next_level_notional
+        grid_cap_quote = Decimal(str(executor.config.total_amount_quote or 0))
+        current_pair_exposure = self.current_exposure_per_coin.get(symbol, Decimal("0"))
+        risk_reference = Decimal(str(getattr(self.config, "risk_reference_balance", 0) or 0))
+        max_pair_exposure = (
+            risk_reference * exposure_pct_to_fraction(self.config.max_exposure_per_coin_pct)
+            if risk_reference > 0 else Decimal("0")
+        )
+
+        hard_risk_blocks: List[str] = []
+        if not getattr(self.risk_guard_v2, "trading_enabled", True):
+            hard_risk_blocks.append("KILL_SWITCH_ACTIVE")
+        if grid_cap_quote > 0 and projected_quote > grid_cap_quote:
+            hard_risk_blocks.append("GRID_EXPOSURE_EXCEEDED")
+        if max_pair_exposure > 0 and current_pair_exposure > max_pair_exposure:
+            hard_risk_blocks.append("PAIR_EXPOSURE_EXCEEDED")
+        if smart_entry["allowed"] is False and smart_entry["reason_code"] not in {
+            "DATA_INSUFFICIENT", "DATA_UNAVAILABLE", "EVALUATION_ERROR",
+        }:
+            hard_risk_blocks.append("SMART_ENTRY_BLOCK")
+        if current_grid_score is not None and current_grid_score["composite"] < current_grid_score["minimum"]:
+            hard_risk_blocks.append("GRID_SCORE_BLOCK")
+        if mtf_protection is False:
+            hard_risk_blocks.append("MTF_PROTECTION_BLOCK")
+        if mtf_conditions is False:
+            hard_risk_blocks.append("MTF_CONDITIONS_BLOCK")
+
+        if data_missing:
+            outcome = "DATA_UNAVAILABLE"
+            reason_code = data_missing[0]
+        elif hard_risk_blocks:
+            outcome = "HYPOTHETICAL_BLOCK"
+            reason_code = hard_risk_blocks[0]
+        else:
+            outcome = "HYPOTHETICAL_ALLOW"
+            reason_code = "ADAPTIVE_BUY_QUALITY_PASS"
+
+        configured_cap = getattr(executor.config, "max_executed_open_orders", None)
+        hard_cap_would_block = bool(
+            isinstance(configured_cap, int)
+            and len(completed_buys) >= configured_cap
+        )
+        snapshot_data = {
+            "trigger": trigger,
+            "candidate_buy_number": len(completed_buys) + 1,
+            "completed_buy_count": len(completed_buys),
+            "completed_buy_timestamp": max(
+                (
+                    float(order.get("last_update_timestamp") or 0) / 1000
+                    for order in completed_buys
+                ),
+                default=None,
+            ),
+            "next_level_id": next_level.get("id"),
+            "next_level_price": str(next_level.get("price")),
+            "next_level_notional_quote": str(next_level_notional),
+            "current_price": str(current_price),
+            "next_level_reached": current_price <= Decimal(str(next_level.get("price") or 0)),
+            "configured_buy_cap": configured_cap,
+            "hard_cap_would_block": hard_cap_would_block,
+            "hard_cap_reason_code": (
+                f"HARD_BUY_CAP_{configured_cap}" if hard_cap_would_block else None
+            ),
+            "entry_scores": {
+                "trend_score": executor.custom_info.get("entry_trend_score"),
+                "grid_score": executor.custom_info.get("entry_grid_score"),
+                "regime": executor.custom_info.get("entry_regime"),
+            },
+            "current_scores": {
+                "trend_score": getattr(trend, "trend_score", None) if trend else None,
+                "trend_1h": getattr(trend, "trend_60m", None) if trend else None,
+                "trend_4h": getattr(trend, "trend_240m", None) if trend else None,
+                "trend_24h": getattr(trend, "trend_1440m", None) if trend else None,
+                "grid": current_grid_score,
+                "regime": regime,
+            },
+            "freshness": {
+                "is_fresh": bool(freshness.is_fresh) if freshness is not None else None,
+                "details": getattr(freshness, "details", None) if freshness is not None else None,
+                "trend_last_updated": getattr(trend, "last_updated", None) if trend else None,
+                "candle_count": len(candles),
+            },
+            "smart_entry": {
+                "allowed": bool(smart_entry.get("allowed")),
+                "reason_code": smart_entry.get("reason_code"),
+                "reason": smart_entry.get("reason"),
+                "indicators": (
+                    {
+                        "rsi": float(smart_entry["indicators"].rsi_14),
+                        "atr_pct": float(smart_entry["indicators"].atr_pct),
+                        "wick_ratio": float(smart_entry["indicators"].wick_ratio),
+                    }
+                    if smart_entry.get("indicators") is not None else None
+                ),
+            },
+            "mtf": {
+                "protection": mtf_protection,
+                "conditions": mtf_conditions,
+            },
+            "position": {
+                "average_entry": executor.custom_info.get("break_even_price"),
+                "drawdown_pct": executor.custom_info.get("position_pnl_pct"),
+                "position_size_quote": executor.custom_info.get("position_size_quote"),
+                "distance_to_stop_pct": (
+                    float(executor.custom_info.get("position_pnl_pct") or 0)
+                    + float(executor.config.triple_barrier_config.stop_loss or 0)
+                ),
+                "executed_quote": str(executed_quote),
+                "projected_executed_quote": str(projected_quote),
+                "grid_cap_quote": str(grid_cap_quote),
+                "current_pair_exposure": str(current_pair_exposure),
+                "max_pair_exposure": str(max_pair_exposure),
+            },
+            "risk_blocks": hard_risk_blocks,
+            "data_missing": data_missing,
+        }
+
+        decision = None
+        if self.decision_logger and self.decision_logger.enabled:
+            decision = self.decision_logger.create_snapshot(
+                "adaptive_buy_shadow", symbol, self.config.connector_name
+            )
+            decision.timestamp = now
+            decision.outcome = outcome
+            decision.rejected_by = hard_risk_blocks[0] if hard_risk_blocks else (
+                data_missing[0] if data_missing else None
+            )
+            decision.reason_code = reason_code
+            decision.reason_msg = reason_code
+            decision.market = build_market_features(symbol, self.trend_calculator)
+            decision.strategy = snapshot_data
+            decision.bot_state = build_bot_state(
+                self.bot_start_time,
+                self.circuit_breaker_active,
+                self.api_error_paused,
+                paper_trading=getattr(self.config, "paper_trading", False),
+            )
+            decision.risk = build_risk_context(self.risk_manager, self.drawdown_tracker)
+            decision.filter_checks = build_filter_checks_from_trace(smart_entry.get("trace"))
+            self.decision_logger.log(decision)
+
+        self.logger().info(
+            "[ADAPTIVE_BUY_SHADOW] executor=%s pair=%s candidate=%s outcome=%s reason=%s "
+            "hard_cap_would_block=%s trigger=%s",
+            executor.id[:8], symbol, len(completed_buys) + 1, outcome, reason_code,
+            hard_cap_would_block, trigger,
+        )
+
+    def _run_adaptive_buy_shadow(self) -> None:
+        """Observe hypothetical BUY 3/4 quality without changing the order flow."""
+        if not bool(getattr(self.config, "adaptive_buy_shadow_mode", False)):
+            return
+        if getattr(self, "_adaptive_buy_shadow_states", None) is None:
+            self._adaptive_buy_shadow_states = {}
+
+        active_ids = {executor.id for executor in self.executors_info if executor.is_active}
+        self._adaptive_buy_shadow_states = {
+            executor_id: state
+            for executor_id, state in self._adaptive_buy_shadow_states.items()
+            if executor_id in active_ids
+        }
+
+        for executor in self.executors_info:
+            if not executor.is_active or getattr(executor.config, "type", None) != "grid_executor":
+                continue
+            completed_buys = self._completed_buy_orders(executor)
+            configured_cap = getattr(executor.config, "max_executed_open_orders", None)
+            if len(completed_buys) == 2:
+                candidate_buy = 3
+            elif len(completed_buys) == 3 and configured_cap != 2:
+                candidate_buy = 4
+            else:
+                continue
+
+            trend = self.trend_calculator.get_trend(executor.config.trading_pair) if self.trend_calculator else None
+            current_price = Decimal(str(getattr(trend, "current_price", 0) or 0))
+            if current_price <= 0:
+                continue
+            next_level = self._next_inactive_buy_level(executor, current_price)
+            if next_level is None:
+                continue
+
+            state_key = (candidate_buy, str(next_level.get("id")), str(next_level.get("price")))
+            state = self._adaptive_buy_shadow_states.setdefault(
+                executor.id,
+                {"key": state_key, "initial": False, "touched": False},
+            )
+            if state["key"] != state_key:
+                state.clear()
+                state.update({"key": state_key, "initial": False, "touched": False})
+
+            reached = current_price <= Decimal(str(next_level.get("price") or 0))
+            if not state["initial"]:
+                state["initial"] = True
+                state["touched"] = reached
+                self._record_adaptive_buy_shadow(
+                    executor,
+                    executor.config.trading_pair,
+                    "POST_BUY_2" if candidate_buy == 3 else "POST_BUY_3",
+                    completed_buys,
+                    next_level,
+                )
+            elif reached and not state["touched"]:
+                state["touched"] = True
+                self._record_adaptive_buy_shadow(
+                    executor,
+                    executor.config.trading_pair,
+                    "NEXT_LEVEL_TOUCHED",
+                    completed_buys,
+                    next_level,
+                )
 
     def _executor_open_order_cap(self, timestamp: float):
         """Controller hook; disabled unless a specific controller opts in."""

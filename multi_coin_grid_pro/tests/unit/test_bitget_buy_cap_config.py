@@ -1,3 +1,4 @@
+import copy
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -10,6 +11,7 @@ from bidict import bidict
 from hummingbot.connector.exchange.bitget import bitget_constants as CONSTANTS
 from hummingbot.connector.exchange.bitget.bitget_api_order_book_data_source import BitgetAPIOrderBookDataSource
 from multi_coin_grid_pro.controllers.multi_coin_grid_controller import MultiCoinGridController
+from multi_coin_grid_pro.observability.event_logger import compute_config_hash
 from multi_coin_grid_pro.scripts.multi_coin_grid_v2 import MultiCoinGridStrategyV2
 from multi_coin_grid_pro.spot_bitget.config_manager import SpotGridBitgetConfigManager
 from multi_coin_grid_pro.spot_bitget.config_schema import SpotGridBitgetConfig
@@ -23,6 +25,18 @@ def test_bitget_recovery_sampling_starts_after_first_completed_buy():
 
     assert config.post_fill_sampling_start_fill == 1
     assert config.soft_risk_baseline_fills == 4
+    assert config.max_executed_buy_orders_per_executor == 2
+    assert config.buy_cap_config_version == "bitget-buy-cap-v2"
+    assert config.adaptive_buy_shadow_mode is False
+
+
+def test_cap_and_shadow_settings_participate_in_config_hash():
+    base = SpotGridBitgetConfig(max_executed_buy_orders_per_executor=2)
+    cap4 = base.model_copy(update={"max_executed_buy_orders_per_executor": 4})
+    shadow = base.model_copy(update={"adaptive_buy_shadow_mode": True})
+
+    assert compute_config_hash(base) != compute_config_hash(cap4)
+    assert compute_config_hash(base) != compute_config_hash(shadow)
 
 
 def test_buy_cap_is_disabled_without_activation_timestamp():
@@ -62,6 +76,153 @@ def test_controller_hook_scopes_cap_to_new_bitget_usdt_after_activation():
         max_executed_buy_orders_per_executor=3,
     )
     assert controller._executor_open_order_cap(activation) == 3
+
+
+def _shadow_executor(buy_count=2):
+    filled_orders = [
+        {
+            "client_order_id": f"buy-{index}",
+            "trade_type": "BUY",
+            "amount": "10",
+            "executed_amount_base": "10",
+            "executed_amount_quote": "10",
+            "last_update_timestamp": 1_800_000_000_000 + index,
+        }
+        for index in range(buy_count)
+    ]
+    return SimpleNamespace(
+        id="adaptive-shadow-executor",
+        is_active=True,
+        config=SimpleNamespace(
+            type="grid_executor",
+            trading_pair="TEST-USDT",
+            total_amount_quote=Decimal("40"),
+            max_executed_open_orders=2,
+            triple_barrier_config=SimpleNamespace(stop_loss=Decimal("0.02")),
+        ),
+        custom_info={
+            "filled_orders": filled_orders,
+            "levels_by_state": {
+                "NOT_ACTIVE": [
+                    {
+                        "id": "L3",
+                        "price": "90",
+                        "amount_quote": "10",
+                    }
+                ]
+            },
+            "entry_trend_score": 4.0,
+            "entry_grid_score": {"composite": 0.7},
+            "entry_regime": "CHOP",
+            "break_even_price": "100",
+            "position_pnl_pct": Decimal("-0.005"),
+            "position_size_quote": Decimal("20"),
+            "executed_open_order_count": buy_count,
+            "reserved_open_order_count": 0,
+        },
+    )
+
+
+def _shadow_controller(executor):
+    controller = object.__new__(SpotGridBitgetController)
+    controller.config = SimpleNamespace(
+        adaptive_buy_shadow_mode=True,
+        connector_name="bitget",
+        use_multi_timeframe_buy=True,
+        use_multi_timeframe=True,
+        risk_reference_balance=Decimal("200"),
+        max_exposure_per_coin_pct=0.5,
+        paper_trading=False,
+    )
+    controller.executors_info = [executor]
+    controller._adaptive_buy_shadow_states = {}
+    controller.trend_calculator = MagicMock()
+    controller.trend_calculator.get_trend.return_value = SimpleNamespace(
+        current_price=Decimal("95"),
+        last_updated=1_700_000_000,
+        candles=[SimpleNamespace()] * 288,
+        trend_score=3.5,
+        trend_60m=0.5,
+        trend_240m=0.4,
+        trend_1440m=1.0,
+        trend_pct=0.5,
+        consensus_trend_pct=0.8,
+        volatility=1.2,
+        price_history=[1] * 100,
+    )
+    controller._last_detected_regime = "CHOP"
+    controller.market_data_provider = MagicMock()
+    controller.market_data_provider.time.return_value = 1_700_000_000
+    controller.staleness_guard = MagicMock()
+    controller.staleness_guard.is_data_fresh.return_value = SimpleNamespace(
+        is_fresh=True,
+        reason=SimpleNamespace(value="FRESH"),
+        details="fresh",
+    )
+    controller.grid_suitability_scorer = MagicMock()
+    controller.grid_suitability_scorer.min_grid_score = 0.5
+    controller.grid_suitability_scorer.score_coin.return_value = SimpleNamespace(
+        score=0.72,
+        range_efficiency=0.2,
+        mean_reversion=0.8,
+        bounce_rate=0.6,
+        atr_consistency=0.7,
+    )
+    controller._evaluate_smart_entry_v2 = MagicMock(return_value={
+        "allowed": True,
+        "reason_code": None,
+        "reason": "allowed",
+        "trace": None,
+        "indicators": SimpleNamespace(rsi_14=50.0, atr_pct=1.0, wick_ratio=0.5),
+    })
+    controller._check_multi_timeframe_buy = MagicMock(return_value=True)
+    controller._check_multi_timeframe_buy_conditions = MagicMock(return_value=True)
+    controller.risk_guard_v2 = SimpleNamespace(trading_enabled=True)
+    controller.current_exposure_per_coin = {"TEST-USDT": Decimal("40")}
+    controller.decision_logger = MagicMock()
+    controller.decision_logger.enabled = True
+    controller.decision_logger.create_snapshot.return_value = SimpleNamespace()
+    controller.bot_start_time = 1_699_999_000
+    controller.circuit_breaker_active = False
+    controller.api_error_paused = False
+    controller.risk_manager = SimpleNamespace(
+        daily_loss_pct=0.0,
+        remaining_daily_notional=Decimal("100"),
+    )
+    controller.drawdown_tracker = None
+    controller.actions_queue = MagicMock()
+    controller.logger = MagicMock()
+    return controller
+
+
+def test_adaptive_buy_shadow_is_read_only_and_cap_is_not_a_risk_block():
+    executor = _shadow_executor()
+    original = copy.deepcopy(executor.custom_info)
+    controller = _shadow_controller(executor)
+
+    assert controller._run_adaptive_buy_shadow() is None
+
+    snapshot = controller.decision_logger.create_snapshot.return_value
+    assert snapshot.outcome == "HYPOTHETICAL_ALLOW"
+    assert snapshot.strategy["hard_cap_would_block"] is True
+    assert snapshot.strategy["hard_cap_reason_code"] == "HARD_BUY_CAP_2"
+    assert executor.custom_info == original
+    controller._evaluate_smart_entry_v2.assert_called_once_with(
+        "TEST-USDT",
+        side_effect_free=True,
+        order_size_quote=10.0,
+    )
+    controller.actions_queue.put_nowait.assert_not_called()
+
+
+def test_adaptive_buy_shadow_does_not_invent_a_buy4_under_cap2():
+    executor = _shadow_executor(buy_count=3)
+    controller = _shadow_controller(executor)
+
+    controller._run_adaptive_buy_shadow()
+
+    controller.decision_logger.log.assert_not_called()
+    controller._evaluate_smart_entry_v2.assert_not_called()
 
 
 def test_config_manager_uses_explicit_file_override(monkeypatch, tmp_path: Path):

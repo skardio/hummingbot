@@ -717,6 +717,30 @@ class TestVwapSlopeGuardAndParabolic(unittest.TestCase):
         self.assertFalse(allowed)
         self.assertIn("PARABOLIC_COOLDOWN_ACTIVE", reason)
 
+    def test_parabolic_shadow_evaluation_preserves_live_cooldown_state(self):
+        """Pure shadow evaluation observes the detector without changing cooldown state."""
+        f = self._make_filter(
+            parabolic_detector_enabled=True,
+            parabolic_detector_shadow_mode=False,
+            parabolic_vwap_dev_min_pct=18.0,
+            parabolic_accel_5m_min_pct=2.5,
+            parabolic_accel_15m_min_pct=6.0,
+            parabolic_cooldown_minutes=30,
+        )
+        ind = CandleIndicators(**self._BASE_IND)
+
+        allowed, reason, _ = f.allows_entry(
+            "SOL-EUR",
+            ind,
+            accel_5m_pct=3.0,
+            accel_15m_pct=7.0,
+            side_effect_free=True,
+        )
+
+        self.assertFalse(allowed)
+        self.assertIn("PARABOLIC_DETECTED", reason)
+        self.assertNotIn("SOL-EUR", f._parabolic_cooldowns)
+
     def test_parabolic_passes_when_accel_missing(self):
         """Missing acceleration data → fail open (entry allowed)."""
         f = self._make_filter(

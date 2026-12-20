@@ -81,7 +81,8 @@ class MomentumIndicatorService:
         current_price: float,
         current_vwap: Optional[float],
         candles: List[Dict],
-        timestamp: Optional[float] = None
+        timestamp: Optional[float] = None,
+        side_effect_free: bool = False,
     ) -> MomentumMetrics:
         """
         Calculate all momentum metrics for a symbol.
@@ -102,12 +103,14 @@ class MomentumIndicatorService:
         # Validate inputs
         if not candles:
             return self._create_error_metrics(
-                symbol, ts, "insufficient_history", "No candles provided"
+                symbol, ts, "insufficient_history", "No candles provided",
+                side_effect_free=side_effect_free,
             )
 
         if current_price <= 0:
             return self._create_error_metrics(
-                symbol, ts, "invalid_price", f"Invalid current price: {current_price}"
+                symbol, ts, "invalid_price", f"Invalid current price: {current_price}",
+                side_effect_free=side_effect_free,
             )
 
         # Calculate VWAP deviation
@@ -132,7 +135,8 @@ class MomentumIndicatorService:
 
         # Log warning once per symbol if data is missing (rate-limited)
         if reason:
-            self._log_warning_once(symbol, f"Incomplete metrics: {reason}")
+            if not side_effect_free:
+                self._log_warning_once(symbol, f"Incomplete metrics: {reason}")
 
         return MomentumMetrics(
             timestamp=ts,
@@ -251,10 +255,12 @@ class MomentumIndicatorService:
         symbol: str,
         timestamp: float,
         error_type: str,
-        message: str
+        message: str,
+        side_effect_free: bool = False,
     ) -> MomentumMetrics:
         """Create metrics object with all None values and error reason."""
-        self._log_warning_once(symbol, f"{error_type}: {message}")
+        if not side_effect_free:
+            self._log_warning_once(symbol, f"{error_type}: {message}")
 
         return MomentumMetrics(
             timestamp=timestamp,

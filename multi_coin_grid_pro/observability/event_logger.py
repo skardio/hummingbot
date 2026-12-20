@@ -425,8 +425,12 @@ def compute_config_hash(config_dict: Dict, logger: Optional[logging.Logger] = No
     Returns:
         12-character hex hash string
     """
+    if hasattr(config_dict, "model_dump"):
+        config_dict = config_dict.model_dump()
     relevant_keys = [
         "max_simultaneous_coins", "total_amount_quote",
+        "max_executed_buy_orders_per_executor", "buy_cap_activation_timestamp_utc",
+        "buy_cap_config_version", "adaptive_buy_shadow_mode",
         "trend_min_change_pct", "min_grid_spread_pct",
         "smart_entry_filter", "use_multi_timeframe_buy",
         "risk_limits", "observability"
