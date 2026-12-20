@@ -11694,7 +11694,23 @@ class MultiCoinGridController(ControllerBase):
             except (TypeError, ValueError, ArithmeticError):
                 continue
             if amount > 0 and executed >= amount:
-                completed[order_id] = payload
+                order = dict(payload)
+                order_fills = list((payload.get("order_fills") or {}).values())
+                fill_timestamps = [
+                    int(fill["fill_timestamp"])
+                    for fill in order_fills
+                    if isinstance(fill, dict) and fill.get("fill_timestamp") is not None
+                ]
+                executed_quote = Decimal(str(payload.get("executed_amount_quote") or 0))
+                order.update({
+                    "first_fill_timestamp": min(fill_timestamps) if fill_timestamps else None,
+                    "last_fill_timestamp": max(fill_timestamps) if fill_timestamps else None,
+                    "measured_executed_quote": (
+                        str(executed_quote) if executed_quote > 0 else None
+                    ),
+                    "fill_measurement_available": executed_quote > 0,
+                })
+                completed[order_id] = order
 
         levels = custom_info.get("levels_by_state") or {}
         for state in ("OPEN_ORDER_FILLED", "CLOSE_ORDER_PLACED", "COMPLETE"):
@@ -11708,8 +11724,11 @@ class MultiCoinGridController(ControllerBase):
                     "client_order_id": order_id,
                     "trade_type": "BUY",
                     "price": str(level.get("price") or 0),
-                    "executed_amount_quote": str(level.get("amount_quote") or 0),
-                    "last_update_timestamp": 0,
+                    "planned_amount_quote": str(level.get("amount_quote") or 0),
+                    "measured_executed_quote": None,
+                    "first_fill_timestamp": None,
+                    "last_fill_timestamp": None,
+                    "fill_measurement_available": False,
                     "source_state": state,
                     "level_id": level.get("id"),
                 }
@@ -11849,9 +11868,17 @@ class MultiCoinGridController(ControllerBase):
                 )
 
         executed_quote = sum(
-            (Decimal(str(order.get("executed_amount_quote") or 0)) for order in completed_buys),
+            (
+                Decimal(str(order.get("measured_executed_quote") or 0))
+                for order in completed_buys
+                if order.get("fill_measurement_available")
+            ),
             Decimal("0"),
         )
+        measured_buy_count = sum(
+            bool(order.get("fill_measurement_available")) for order in completed_buys
+        )
+        missing_fill_measurements = len(completed_buys) - measured_buy_count
         projected_quote = executed_quote + next_level_notional
         grid_cap_quote = Decimal(str(executor.config.total_amount_quote or 0))
         current_pair_exposure = self.current_exposure_per_coin.get(symbol, Decimal("0"))
@@ -11906,16 +11933,32 @@ class MultiCoinGridController(ControllerBase):
             and len(completed_buys) >= configured_cap
         )
         snapshot_data = {
+            "executor_id": executor.id,
             "trigger": trigger,
             "candidate_buy_number": len(completed_buys) + 1,
             "completed_buy_count": len(completed_buys),
             "completed_buy_timestamp": max(
                 (
-                    float(order.get("last_update_timestamp") or 0) / 1000
+                    int(order["last_fill_timestamp"]) / 1000
                     for order in completed_buys
+                    if order.get("last_fill_timestamp") is not None
                 ),
                 default=None,
             ),
+            "completed_buy_orders": [
+                {
+                    "order_id": order.get("client_order_id"),
+                    "source_state": order.get("source_state"),
+                    "first_fill_timestamp": order.get("first_fill_timestamp"),
+                    "last_fill_timestamp": order.get("last_fill_timestamp"),
+                    "executed_quote": order.get("measured_executed_quote"),
+                    "planned_amount_quote": order.get("planned_amount_quote"),
+                    "fill_measurement_available": bool(order.get("fill_measurement_available")),
+                }
+                for order in completed_buys
+            ],
+            "measured_buy_count": measured_buy_count,
+            "missing_fill_measurements": missing_fill_measurements,
             "next_level_id": next_level.get("id"),
             "next_level_price": str(next_level.get("price")),
             "next_level_notional_quote": str(next_level_notional),
@@ -11971,7 +12014,9 @@ class MultiCoinGridController(ControllerBase):
                     + float(executor.config.triple_barrier_config.stop_loss or 0)
                 ),
                 "executed_quote": str(executed_quote),
+                "executed_quote_is_complete": missing_fill_measurements == 0,
                 "projected_executed_quote": str(projected_quote),
+                "projected_executed_quote_is_complete": missing_fill_measurements == 0,
                 "grid_cap_quote": str(grid_cap_quote),
                 "current_pair_exposure": str(current_pair_exposure),
                 "already_reserved_quote": str(already_reserved_quote),

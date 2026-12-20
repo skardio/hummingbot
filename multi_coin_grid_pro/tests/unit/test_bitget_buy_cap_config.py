@@ -11,6 +11,7 @@ from bidict import bidict
 from hummingbot.connector.exchange.bitget import bitget_constants as CONSTANTS
 from hummingbot.connector.exchange.bitget.bitget_api_order_book_data_source import BitgetAPIOrderBookDataSource
 from multi_coin_grid_pro.controllers.multi_coin_grid_controller import MultiCoinGridController
+from multi_coin_grid_pro.observability.decision_logger import DecisionLogger
 from multi_coin_grid_pro.observability.event_logger import compute_config_hash
 from multi_coin_grid_pro.scripts.multi_coin_grid_v2 import MultiCoinGridStrategyV2
 from multi_coin_grid_pro.spot_bitget.config_manager import SpotGridBitgetConfigManager
@@ -37,6 +38,22 @@ def test_cap_and_shadow_settings_participate_in_config_hash():
 
     assert compute_config_hash(base) != compute_config_hash(cap4)
     assert compute_config_hash(base) != compute_config_hash(shadow)
+
+
+def test_bitget_config_activates_decision_logger(tmp_path):
+    config = SpotGridBitgetConfig(**SpotGridBitgetConfigManager().load_config())
+    observability = config.observability
+
+    assert observability["structured_events_enabled"] is True
+    logger = DecisionLogger(
+        enabled=observability["structured_events_enabled"],
+        output_dir=tmp_path,
+    )
+    assert logger.enabled is True
+    snapshot = logger.create_snapshot("adaptive_buy_shadow", "TEST-USDT", "bitget")
+    logger.log(snapshot)
+    logger.close()
+    assert list(tmp_path.glob("decisions_*.jsonl"))
 
 
 def test_buy_cap_is_disabled_without_activation_timestamp():
@@ -89,6 +106,23 @@ def _shadow_executor(buy_count=2):
         }
         for index in range(buy_count)
     ]
+    held_position_orders = [
+        {
+            "client_order_id": f"buy-{index}",
+            "trade_type": "BUY",
+            "amount": "10",
+            "executed_amount_base": "10",
+            "executed_amount_quote": "10",
+            "price": str(100 - index * 2),
+            "order_fills": {
+                f"trade-{index}": {
+                    "fill_timestamp": 1_800_000_000_000 + index * 1000,
+                    "fill_quote_amount": "10",
+                }
+            },
+        }
+        for index in range(buy_count)
+    ]
     return SimpleNamespace(
         id="adaptive-shadow-executor",
         is_active=True,
@@ -103,6 +137,7 @@ def _shadow_executor(buy_count=2):
             # GridExecutor normally archives a BUY only after the level's SELL
             # completes. Live completed BUYs remain in level state.
             "filled_orders": [],
+            "held_position_orders": held_position_orders,
             "levels_by_state": {
                 "OPEN_ORDER_FILLED": [
                     {**completed_levels[0], "active_close_order": None}
@@ -214,7 +249,15 @@ def test_adaptive_buy_shadow_is_read_only_and_cap_is_not_a_risk_block():
     assert snapshot.strategy["hard_cap_would_block"] is True
     assert snapshot.strategy["hard_cap_reason_code"] == "HARD_BUY_CAP_2"
     assert snapshot.strategy["completed_buy_count"] == 2
+    assert snapshot.strategy["executor_id"] == executor.id
     assert snapshot.strategy["position"]["executed_quote"] == "20"
+    assert snapshot.strategy["position"]["executed_quote_is_complete"] is True
+    assert snapshot.strategy["completed_buy_timestamp"] == 1_800_000_001
+    assert [item["executed_quote"] for item in snapshot.strategy["completed_buy_orders"]] == ["10", "10"]
+    assert [item["last_fill_timestamp"] for item in snapshot.strategy["completed_buy_orders"]] == [
+        1_800_000_000_000,
+        1_800_000_001_000,
+    ]
     assert snapshot.strategy["position"]["incremental_exposure_quote"] == "0"
     assert snapshot.strategy["position"]["projected_pair_exposure"] == "40"
     assert executor.custom_info == original
@@ -263,6 +306,35 @@ def test_adaptive_shadow_deduplicates_live_levels_and_archived_buy_orders():
 
     assert len(completed) == 2
     assert {item["client_order_id"] for item in completed} == {"buy-0", "buy-1"}
+
+
+def test_adaptive_shadow_marks_level_only_fill_measurements_missing():
+    executor = _shadow_executor()
+    executor.custom_info["held_position_orders"] = []
+
+    completed = SpotGridBitgetController._completed_buy_orders(executor)
+
+    assert len(completed) == 2
+    assert all(item["fill_measurement_available"] is False for item in completed)
+    assert all(item["measured_executed_quote"] is None for item in completed)
+    assert all(item["first_fill_timestamp"] is None for item in completed)
+
+
+def test_adaptive_shadow_missing_fill_measurements_are_not_planned_values():
+    executor = _shadow_executor()
+    executor.custom_info["held_position_orders"] = []
+    controller = _shadow_controller(executor)
+
+    controller._run_adaptive_buy_shadow()
+
+    snapshot = controller.decision_logger.create_snapshot.return_value
+    assert snapshot.strategy["position"]["executed_quote"] == "0"
+    assert snapshot.strategy["position"]["executed_quote_is_complete"] is False
+    assert snapshot.strategy["missing_fill_measurements"] == 2
+    assert all(
+        item["executed_quote"] is None
+        for item in snapshot.strategy["completed_buy_orders"]
+    )
 
 
 def test_adaptive_shadow_rechecks_stable_level_after_downward_crossing():
