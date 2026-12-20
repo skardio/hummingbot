@@ -3238,14 +3238,8 @@ class MultiCoinGridController(ControllerBase):
 
         # ===== ST-11: IDLE MODE SCAN THROTTLE =====
         # When idle mode is active, skip expensive processing unless enough time elapsed
-        idle_cfg = getattr(self.config, 'idle_mode', {}) or {}
-        if idle_cfg.get('enabled', True) and self._idle_mode_active:
-            idle_interval = idle_cfg.get('idle_scan_interval_seconds', 120)
-            current_time_idle = time.time()
-            elapsed = current_time_idle - self._last_idle_scan_time
-            if elapsed < idle_interval:
-                return  # Skip this tick — idle mode throttle
-            self._last_idle_scan_time = current_time_idle
+        if self._should_skip_idle_cycle(time.time()):
+            return
 
         # CRITICAL FIX: Always update trends and determine actions, even if mdp_ready is False
         # Market data provider might not be ready if no candle feeds are configured,
@@ -3845,6 +3839,91 @@ class MultiCoinGridController(ControllerBase):
         # causing SmartEntry v2 to reject ALL trades with "Insufficient candle data".
         await self._ensure_historical_data_loaded()
         self._last_processed_data_timestamp = time.time()
+
+    def _active_trading_state_reason(self) -> Optional[str]:
+        """Return why full controller cadence must remain enabled."""
+        if any(getattr(executor, "is_active", False) for executor in (self.executors_info or [])):
+            return "active executor"
+
+        if self.active_coin or self.active_coins or self.active_executor_id:
+            return "tracked active executor"
+
+        if any(
+            Decimal(str(exposure or 0)) > 0
+            for exposure in (getattr(self, "current_exposure_per_coin", {}) or {}).values()
+        ) or Decimal(str(getattr(self, "total_exposure", 0) or 0)) > 0:
+            return "open exposure"
+
+        connector = self.connector or self.connectors.get(self.config.connector_name)
+        if connector is not None:
+            in_flight = getattr(connector, "in_flight_orders", None)
+            if in_flight:
+                return "pending order"
+            private_in_flight = getattr(connector, "_in_flight_orders", None)
+            if private_in_flight:
+                return "pending order"
+
+        return None
+
+    def _reset_idle_mode(self) -> None:
+        self._idle_mode_active = False
+        self._no_edge_cycles = 0
+        self._idle_mode_log_counter = 0
+
+    def _should_skip_idle_cycle(self, current_time: float) -> bool:
+        """Throttle idle scans only when the bot has no owned trading state."""
+        idle_cfg = getattr(self.config, 'idle_mode', {}) or {}
+        if not idle_cfg.get('enabled', True) or not self._idle_mode_active:
+            return False
+
+        active_reason = self._active_trading_state_reason()
+        if active_reason:
+            self.logger().info(
+                f"🔔 IDLE MODE: Deactivated — {active_reason}; restoring normal controller cadence"
+            )
+            self._reset_idle_mode()
+            return False
+
+        idle_interval = idle_cfg.get('idle_scan_interval_seconds', 120)
+        elapsed = current_time - self._last_idle_scan_time
+        if elapsed < idle_interval:
+            return True
+        self._last_idle_scan_time = current_time
+        return False
+
+    def _update_idle_mode_after_no_edge(self) -> None:
+        idle_cfg = getattr(self.config, 'idle_mode', {}) or {}
+        if not idle_cfg.get('enabled', True):
+            return
+
+        active_reason = self._active_trading_state_reason()
+        if active_reason:
+            if self._idle_mode_active:
+                self.logger().info(
+                    f"🔔 IDLE MODE: Not applied — {active_reason}; normal controller cadence retained"
+                )
+            self._reset_idle_mode()
+            return
+
+        self._no_edge_cycles += 1
+        cycles_to_idle = idle_cfg.get('no_edge_cycles_to_idle', 10)
+        log_interval = idle_cfg.get('log_interval_cycles', 5)
+
+        if self._no_edge_cycles >= cycles_to_idle and not self._idle_mode_active:
+            self._idle_mode_active = True
+            self.logger().info(
+                f"💤 IDLE MODE: Activated after {self._no_edge_cycles} cycles "
+                "with no edge — reducing scan frequency"
+            )
+
+        if self._idle_mode_active:
+            self._idle_mode_log_counter += 1
+            if self._idle_mode_log_counter % log_interval == 0:
+                self.logger().info(
+                    f"💤 IDLE MODE: {self._no_edge_cycles} cycles without edge "
+                    f"(scanning every "
+                    f"{idle_cfg.get('idle_scan_interval_seconds', 120)}s)"
+                )
 
     async def _ensure_historical_data_loaded(self) -> None:
         """
@@ -5155,27 +5234,7 @@ class MultiCoinGridController(ControllerBase):
             )
 
             # ===== ST-11: IDLE MODE =====
-            idle_cfg = getattr(self.config, 'idle_mode', {}) or {}
-            if idle_cfg.get('enabled', True):
-                self._no_edge_cycles += 1
-                cycles_to_idle = idle_cfg.get('no_edge_cycles_to_idle', 10)
-                log_interval = idle_cfg.get('log_interval_cycles', 5)
-
-                if self._no_edge_cycles >= cycles_to_idle and not self._idle_mode_active:
-                    self._idle_mode_active = True
-                    self.logger().info(
-                        f"💤 IDLE MODE: Activated after {self._no_edge_cycles} cycles "
-                        "with no edge — reducing scan frequency"
-                    )
-
-                if self._idle_mode_active:
-                    self._idle_mode_log_counter += 1
-                    if self._idle_mode_log_counter % log_interval == 0:
-                        self.logger().info(
-                            f"💤 IDLE MODE: {self._no_edge_cycles} cycles without edge "
-                            f"(scanning every "
-                            f"{idle_cfg.get('idle_scan_interval_seconds', 120)}s)"
-                        )
+            self._update_idle_mode_after_no_edge()
 
             # PHASE 2 FIX: "No better coin" does NOT force close!
             # Risk management (stop loss, P&L targets) controls exits, NOT coin selection
@@ -5196,9 +5255,7 @@ class MultiCoinGridController(ControllerBase):
                 f"🔔 IDLE MODE: Deactivated — edge found ({best_coin}) "
                 f"after {self._no_edge_cycles} idle cycles"
             )
-        self._idle_mode_active = False
-        self._no_edge_cycles = 0
-        self._idle_mode_log_counter = 0
+        self._reset_idle_mode()
 
         # Check if risk controls allow new entries
         if risk_block_new_entries:

@@ -1,8 +1,11 @@
 """Tests for V2-01 (Dynamic Fee Model), ST-11 (Idle Mode), ST-12 (Economic Edge Gate)."""
 import logging
 import unittest
+from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from multi_coin_grid_pro.controllers.multi_coin_grid_controller import MultiCoinGridController
 from multi_coin_grid_pro.logic.fee_aware_filter import FeeAwareFilter
 
 
@@ -71,6 +74,32 @@ class TestIdleMode(unittest.TestCase):
         ctrl._no_edge_cycles = 0
         ctrl._idle_mode_log_counter = 0
         ctrl._last_idle_scan_time = 0.0
+        return ctrl
+
+    def _make_real_controller_stub(self):
+        ctrl = MultiCoinGridController.__new__(MultiCoinGridController)
+        ctrl.config = SimpleNamespace(
+            idle_mode={
+                "enabled": True,
+                "no_edge_cycles_to_idle": 3,
+                "idle_scan_interval_seconds": 120,
+                "log_interval_cycles": 5,
+            },
+            connector_name="bitget",
+        )
+        ctrl.executors_info = []
+        ctrl.active_coin = None
+        ctrl.active_executor_id = None
+        ctrl.active_coins = {}
+        ctrl.current_exposure_per_coin = {}
+        ctrl.total_exposure = Decimal("0")
+        ctrl.connector = SimpleNamespace(in_flight_orders={})
+        ctrl.connectors = {"bitget": ctrl.connector}
+        ctrl._idle_mode_active = False
+        ctrl._no_edge_cycles = 0
+        ctrl._idle_mode_log_counter = 0
+        ctrl._last_idle_scan_time = 0.0
+        ctrl.logger = MagicMock(return_value=MagicMock())
         return ctrl
 
     def test_idle_activates_after_n_cycles(self):
@@ -152,6 +181,49 @@ class TestIdleMode(unittest.TestCase):
 
         # Should log at cycles 4, 9 (0-indexed)
         self.assertEqual(len(logged), 2)
+
+    def test_idle_throttles_without_active_trading_state(self):
+        ctrl = self._make_real_controller_stub()
+        ctrl._idle_mode_active = True
+        ctrl._last_idle_scan_time = 1000.0
+
+        self.assertTrue(ctrl._should_skip_idle_cycle(1100.0))
+        self.assertTrue(ctrl._idle_mode_active)
+
+    def test_idle_throttle_disabled_for_active_executors_pending_orders_and_exposure(self):
+        for active_state in ("executor", "pending_order", "exposure"):
+            with self.subTest(active_state=active_state):
+                ctrl = self._make_real_controller_stub()
+                ctrl._idle_mode_active = True
+                ctrl._no_edge_cycles = 5
+                ctrl._last_idle_scan_time = 1000.0
+
+                if active_state == "executor":
+                    ctrl.executors_info = [SimpleNamespace(is_active=True)]
+                elif active_state == "pending_order":
+                    ctrl.connector.in_flight_orders = {"owned-order": object()}
+                else:
+                    ctrl.current_exposure_per_coin = {"BTC-USDT": Decimal("12.5")}
+
+                self.assertFalse(ctrl._should_skip_idle_cycle(1001.0))
+                self.assertFalse(ctrl._idle_mode_active)
+                self.assertEqual(ctrl._no_edge_cycles, 0)
+
+    def test_idle_transitions_between_inactive_and_active_trading(self):
+        ctrl = self._make_real_controller_stub()
+
+        for _ in range(3):
+            ctrl._update_idle_mode_after_no_edge()
+        self.assertTrue(ctrl._idle_mode_active)
+
+        ctrl.executors_info = [SimpleNamespace(is_active=True)]
+        self.assertFalse(ctrl._should_skip_idle_cycle(1.0))
+        self.assertFalse(ctrl._idle_mode_active)
+
+        ctrl.executors_info = []
+        for _ in range(3):
+            ctrl._update_idle_mode_after_no_edge()
+        self.assertTrue(ctrl._idle_mode_active)
 
 
 class TestEconomicEdgeGate(unittest.TestCase):
