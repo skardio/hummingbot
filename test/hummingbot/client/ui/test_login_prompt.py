@@ -19,6 +19,14 @@ class LoginPromptTest(unittest.TestCase):
         super().setUp()
         self.client_config_map = ClientConfigAdapter(ClientConfigMap())
         self.password = "som-password"
+        self.store_password_patcher = patch(
+            "hummingbot.client.ui.store_password_verification"
+        )
+        self.store_password_mock = self.store_password_patcher.start()
+
+    def tearDown(self) -> None:
+        self.store_password_patcher.stop()
+        super().tearDown()
 
     @patch("hummingbot.client.ui.message_dialog")
     @patch("hummingbot.client.ui.input_dialog")
@@ -93,6 +101,7 @@ class LoginPromptTest(unittest.TestCase):
 
         self.assertTrue(login_prompt(ETHKeyFileSecretManger, style=load_style(self.client_config_map)))
         self.assertEqual(1, len(login_mock.mock_calls))
+        self.store_password_mock.assert_called_once()
         self.assertIn("The password must not be empty.", message_dialog_text)
 
     @patch("hummingbot.client.ui.message_dialog")
@@ -125,6 +134,7 @@ class LoginPromptTest(unittest.TestCase):
 
         self.assertTrue(login_prompt(ETHKeyFileSecretManger, style=load_style(self.client_config_map)))
         self.assertEqual(1, len(login_mock.mock_calls))
+        self.store_password_mock.assert_called_once()
         self.assertIn("Passwords entered do not match, please try again.", message_dialog_text)
 
     @patch("hummingbot.client.ui.message_dialog")
@@ -150,3 +160,4 @@ class LoginPromptTest(unittest.TestCase):
         login_mock.return_value = True
 
         self.assertEqual(login_prompt(ETHKeyFileSecretManger, style=load_style(self.client_config_map)), None)
+        self.store_password_mock.assert_not_called()
