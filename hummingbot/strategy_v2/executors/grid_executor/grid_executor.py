@@ -4831,13 +4831,15 @@ class GridExecutor(ExecutorBase):
 
     def _serialize_active_buy_orders(self) -> List[Dict]:
         """Observation-only fill state for active BUY orders."""
+        filled_orders = getattr(self, "_filled_orders", [])
+        held_position_orders = getattr(self, "_held_position_orders", [])
         archived_ids = {
             str(payload.get("client_order_id") or "")
-            for payload in self._filled_orders + self._held_position_orders
+            for payload in filled_orders + held_position_orders
             if isinstance(payload, dict)
         }
         active: Dict[str, Dict] = {}
-        for level in self.grid_levels:
+        for level in getattr(self, "grid_levels", []):
             tracked = level.active_open_order
             order = getattr(tracked, "order", None) if tracked is not None else None
             if order is None:
