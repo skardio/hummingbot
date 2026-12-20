@@ -736,7 +736,7 @@ class TradingCore:
             await self.connector_manager.update_connector_balances(connector_name)
             return self.connector_manager.get_all_balances(connector_name)
 
-    async def calculate_profitability(self) -> Decimal:
+    async def calculate_profitability(self) -> Optional[Decimal]:
         """
         Determines the profitability of the trading bot.
         This function is used by the KillSwitch class.
@@ -757,6 +757,8 @@ class TradingCore:
                 session=session,
                 config_file_path=self.strategy_file_name)
             perf_metrics = await self.calculate_performance_metrics_by_connector_pair(trades)
+            if any(not metric.valuation_available for metric in perf_metrics):
+                return None
             returns_pct = [perf.return_pct for perf in perf_metrics]
             return sum(returns_pct) / len(returns_pct) if len(returns_pct) > 0 else s_decimal_0
 
@@ -774,7 +776,14 @@ class TradingCore:
             except asyncio.TimeoutError:
                 self.logger().warning("\nA network error prevented the balances retrieval to complete. See logs for more details.")
                 raise
-            perf = await PerformanceMetrics.create(symbol, cur_trades, cur_balances)
+            connector = self.connector_manager.connectors.get(market)
+            perf = await PerformanceMetrics.create(
+                symbol,
+                cur_trades,
+                cur_balances,
+                connector=connector,
+                require_connector_spot=True,
+            )
             performance_metrics.append(perf)
         return performance_metrics
 

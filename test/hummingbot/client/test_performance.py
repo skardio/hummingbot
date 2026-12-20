@@ -2,9 +2,11 @@ import asyncio
 import time
 import unittest
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Awaitable
 from unittest.mock import MagicMock, patch
 
+from hummingbot.client.command.history_command import HistoryCommand
 from hummingbot.client.performance import PerformanceMetrics
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.trade import Trade
@@ -39,6 +41,79 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
     def async_run_with_timeout(self, coroutine: Awaitable, timeout: int = 1):
         ret = asyncio.get_event_loop().run_until_complete(asyncio.wait_for(coroutine, timeout))
         return ret
+
+    @staticmethod
+    def connector(
+        trading_pair: str,
+        price,
+        exchange: str = "bitget",
+        age: float = 1.0,
+        valid: bool = True,
+        failure: Exception = None,
+    ):
+        now = time.time()
+        if exchange == "bitget":
+            book = SimpleNamespace(
+                snapshot_uid=int((now - age) * 1000),
+                last_diff_uid=int((now - age) * 1000),
+                last_applied_trade=time.perf_counter() - age,
+                last_trade_price_rest_updated=-1000,
+            )
+            data_source = SimpleNamespace(
+                last_ws_update_age=lambda pair: age
+            )
+        elif exchange == "okx":
+            book = SimpleNamespace(
+                snapshot_uid=int(now - age),
+                last_diff_uid=int(now - age),
+                last_applied_trade=-1000,
+                last_trade_price_rest_updated=-1000,
+            )
+            data_source = SimpleNamespace()
+        else:
+            book = SimpleNamespace(
+                snapshot_uid=100,
+                last_diff_uid=101,
+                last_applied_trade=time.perf_counter() - age,
+                last_trade_price_rest_updated=-1000,
+            )
+            data_source = SimpleNamespace()
+        tracker = SimpleNamespace(
+            is_order_book_valid=lambda pair: valid,
+            data_source=data_source,
+        )
+        connector = SimpleNamespace(
+            trading_pairs=[trading_pair],
+            order_book_tracker=tracker,
+        )
+        connector.get_order_book = MagicMock(
+            side_effect=failure if failure else None,
+            return_value=book,
+        )
+        connector.get_price_by_type = MagicMock(return_value=price)
+        return connector
+
+    @staticmethod
+    def edge_buy_fill():
+        return TradeFill(
+            config_file_path="spot_grid_bitget",
+            strategy="spot_grid_bitget",
+            market="bitget",
+            symbol="EDGE-USDT",
+            base_asset="EDGE",
+            quote_asset="USDT",
+            timestamp=int(time.time() * 1000),
+            order_id="buy-edge",
+            trade_type="BUY",
+            order_type="LIMIT",
+            price=Decimal("0.2088"),
+            amount=Decimal("50.75"),
+            trade_fee=AddedToCostTradeFee(
+                flat_fees=[TokenAmount("EDGE", Decimal("0.05075"))]
+            ).to_json(),
+            exchange_trade_id="buy-edge-exchange",
+            position=PositionAction.NIL.value,
+        )
 
     def test_position_order_returns_nothing_when_no_open_and_no_close_orders(self):
         trade_for_open = [self.mock_trade(id=f"order{i}", amount=100, price=10, position="INVALID")
@@ -170,6 +245,170 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
             PerformanceMetrics.create(trading_pair, trades, cur_bals))
         self.assertEqual(Decimal("799"), metrics.trade_pnl)
         print(metrics)
+
+    def test_edge_open_pnl_uses_connector_price_for_position_and_base_fee(self):
+        rate_oracle = RateOracle()
+        rate_oracle._prices["EDGE-USDT"] = Decimal("0.0643")
+        RateOracle._shared_instance = rate_oracle
+        connector = self.connector("EDGE-USDT", Decimal("0.2059"), exchange="bitget")
+        trades = [self.edge_buy_fill()]
+        balances = {
+            "EDGE": Decimal("50.69925"),
+            "USDT": Decimal("989.4034"),
+        }
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT", trades, balances, connector=connector
+            )
+        )
+
+        self.assertTrue(metrics.valuation_available)
+        self.assertEqual(metrics.cur_price, Decimal("0.2059"))
+        self.assertEqual(metrics.fee_in_quote, Decimal("0.010449425"))
+        self.assertEqual(metrics.total_pnl, Decimal("-0.157624425"))
+        self.assertNotEqual(PerformanceMetrics.smart_round(metrics.total_pnl), Decimal("-7.33"))
+
+    def test_same_ticker_uses_actual_connector_price_per_exchange(self):
+        rate_oracle = RateOracle()
+        rate_oracle._prices["EDGE-USDT"] = Decimal("0.0643")
+        RateOracle._shared_instance = rate_oracle
+        trades = [self.edge_buy_fill()]
+        balances = {"EDGE": Decimal("50.69925"), "USDT": Decimal("989.4034")}
+        bitget = self.connector("EDGE-USDT", Decimal("0.2059"), exchange="bitget")
+        okx = self.connector("EDGE-USDT", Decimal("1.25"), exchange="okx")
+
+        bitget_metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create("EDGE-USDT", trades, balances, connector=bitget)
+        )
+        okx_metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create("EDGE-USDT", trades, balances, connector=okx)
+        )
+
+        self.assertEqual(bitget_metrics.cur_price, Decimal("0.2059"))
+        self.assertEqual(okx_metrics.cur_price, Decimal("1.25"))
+
+    def test_connector_spot_price_rejects_stale_missing_and_invalid_values(self):
+        scenarios = (
+            ("stale", self.connector("EDGE-USDT", Decimal("0.2059"), age=31)),
+            ("invalid book", self.connector(
+                "EDGE-USDT", Decimal("0.2059"), valid=False
+            )),
+            ("missing book", self.connector(
+                "EDGE-USDT", Decimal("0.2059"), failure=ValueError("missing")
+            )),
+            ("zero", self.connector("EDGE-USDT", Decimal("0"))),
+            ("nan", self.connector("EDGE-USDT", Decimal("NaN"))),
+        )
+        for name, connector in scenarios:
+            with self.subTest(name=name):
+                metrics = self.async_run_with_timeout(
+                    PerformanceMetrics.create(
+                        "EDGE-USDT",
+                        [self.edge_buy_fill()],
+                        {"EDGE": Decimal("50.69925"), "USDT": Decimal("989.4034")},
+                        connector=connector,
+                    )
+                )
+                self.assertFalse(metrics.valuation_available)
+                self.assertEqual(metrics.valuation_status, "PRICE_UNAVAILABLE")
+                self.assertIsNone(metrics.cur_price)
+                self.assertIsNone(metrics.trade_pnl)
+                self.assertIsNone(metrics.total_pnl)
+                self.assertIsNone(metrics.return_pct)
+
+        missing_connector = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT",
+                [self.edge_buy_fill()],
+                {"EDGE": Decimal("50.69925"), "USDT": Decimal("989.4034")},
+                connector=None,
+                require_connector_spot=True,
+            )
+        )
+        self.assertFalse(missing_connector.valuation_available)
+        self.assertEqual(missing_connector.valuation_status, "PRICE_UNAVAILABLE")
+
+    def test_connector_freshness_supports_bitget_okx_and_kraken_books(self):
+        for exchange in ("bitget", "okx", "kraken"):
+            with self.subTest(exchange=exchange):
+                connector = self.connector(
+                    "EDGE-USDT", Decimal("0.2059"), exchange=exchange
+                )
+                price, status = PerformanceMetrics.get_connector_spot_price(
+                    connector, "EDGE-USDT"
+                )
+                self.assertEqual(status, "AVAILABLE")
+                self.assertEqual(price, Decimal("0.2059"))
+
+    def test_connector_valuation_preserves_closed_position_and_residual_inventory(self):
+        connector = self.connector("EDGE-USDT", Decimal("0.2053"), exchange="bitget")
+        sell = TradeFill(
+            config_file_path="spot_grid_bitget",
+            strategy="spot_grid_bitget",
+            market="bitget",
+            symbol="EDGE-USDT",
+            base_asset="EDGE",
+            quote_asset="USDT",
+            timestamp=int(time.time() * 1000) + 1000,
+            order_id="sell-edge",
+            trade_type="SELL",
+            order_type="LIMIT",
+            price=Decimal("0.2047"),
+            amount=Decimal("101.41"),
+            trade_fee=DeductedFromReturnsTradeFee(
+                flat_fees=[TokenAmount("USDT", Decimal("0.02075863"))]
+            ).to_json(),
+            exchange_trade_id="sell-edge-exchange",
+            position=PositionAction.NIL.value,
+        )
+        first_buy = self.edge_buy_fill()
+        second_buy = self.edge_buy_fill()
+        second_buy.order_id = "buy-edge-2"
+        second_buy.exchange_trade_id = "buy-edge-2-exchange"
+        second_buy.timestamp += 1
+        second_buy.amount = Decimal("50.77")
+        second_buy.price = Decimal("0.2057")
+        second_buy.trade_fee = AddedToCostTradeFee(
+            flat_fees=[TokenAmount("EDGE", Decimal("0.05077"))]
+        ).to_json()
+        trades = [first_buy, second_buy, sell]
+        balances = {
+            "EDGE": Decimal("0.00848"),
+            "USDT": Decimal("99.69787937"),
+        }
+
+        metrics = self.async_run_with_timeout(
+            PerformanceMetrics.create(
+                "EDGE-USDT", trades, balances, connector=connector
+            )
+        )
+
+        self.assertTrue(metrics.valuation_available)
+        self.assertAlmostEqual(
+            float(metrics.total_pnl), -0.300379686, places=9
+        )
+
+    def test_history_rendering_marks_price_unavailable(self):
+        metrics = PerformanceMetrics()
+        metrics.valuation_available = False
+        metrics.valuation_status = "PRICE_UNAVAILABLE"
+        metrics.start_price = Decimal("0.2088")
+        metrics.cur_price = None
+        metrics.hold_value = None
+        metrics.cur_value = None
+        metrics.trade_pnl = None
+        metrics.total_pnl = None
+        metrics.return_pct = None
+        history = SimpleNamespace(notify=MagicMock())
+
+        HistoryCommand.report_performance_by_market(
+            history, "bitget", "EDGE-USDT", metrics, precision=4
+        )
+
+        rendered = history.notify.call_args.args[0]
+        self.assertIn("PRICE_UNAVAILABLE", rendered)
+        self.assertNotIn("-7.33", rendered)
 
     @patch('hummingbot.client.performance.PerformanceMetrics._is_trade_fill')
     def test_performance_metrics_for_derivatives(self, is_trade_fill_mock):

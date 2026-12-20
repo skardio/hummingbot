@@ -138,6 +138,32 @@ class InterfaceUtilsTest(unittest.TestCase):
         self.assertEqual('Trades: 2, Total P&L: 5.00 USDT, Return %: 1.50%', mock_result.log.call_args_list[1].args[0])
 
     @patch("hummingbot.client.ui.interface_utils._sleep", new_callable=AsyncMock)
+    @patch("hummingbot.client.ui.interface_utils.PerformanceMetrics.create", new_callable=AsyncMock)
+    @patch("hummingbot.client.hummingbot_application.HummingbotApplication")
+    def test_start_trade_monitor_reports_price_unavailable(self, mock_hb_app, mock_perf, mock_sleep):
+        mock_result = MagicMock()
+        mock_app = mock_hb_app.main_application()
+        mock_app.trading_core._strategy_running = True
+        mock_app.trading_core.strategy = MagicMock()
+        mock_app.trading_core.markets = {"a": MagicMock(ready=True)}
+        mock_app.trading_core.trade_fill_db = MagicMock()
+        mock_app._get_trades_from_session.return_value = [
+            MagicMock(market="bitget", symbol="EDGE-USDT")
+        ]
+        mock_app.trading_core.get_current_balances = AsyncMock()
+        mock_perf.return_value = MagicMock(return_pct=None, total_pnl=None)
+        mock_sleep.side_effect = asyncio.CancelledError()
+
+        with self.assertRaises(asyncio.CancelledError):
+            self.async_run_with_timeout(start_trade_monitor(mock_result))
+
+        self.assertEqual(
+            "Trades: 1, Total P&L: N/A (PRICE_UNAVAILABLE), "
+            "Return %: N/A (PRICE_UNAVAILABLE)",
+            mock_result.log.call_args_list[1].args[0],
+        )
+
+    @patch("hummingbot.client.ui.interface_utils._sleep", new_callable=AsyncMock)
     @patch("hummingbot.client.hummingbot_application.HummingbotApplication")
     def test_start_trade_monitor_market_not_ready(self, mock_hb_app, mock_sleep):
         mock_result = MagicMock()

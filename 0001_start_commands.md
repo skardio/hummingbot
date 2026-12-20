@@ -13,6 +13,7 @@ python track_v5_paper.py
   > //home/mo/repos/hummingbot/logs/momentum_live.log 2>&1 &  python3 -m pytest multi_coin_grid_pro/tests/unit/ -q
 
 
+/resume 68168db3-a823-4b32-9606-4603f5876e50
 
 source ~/.venvs/bot/bin/activate
 cd /home/mo/repos/hummingbot

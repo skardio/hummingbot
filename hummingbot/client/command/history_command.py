@@ -67,7 +67,7 @@ class HistoryCommand:
                              start_time: float,
                              trades: List[TradeFill],
                              precision: Optional[int] = None,
-                             display_report: bool = True) -> Decimal:
+                             display_report: bool = True) -> Optional[Decimal]:
         market_info: Set[Tuple[str, str]] = set((t.market, t.symbol) for t in trades)
         if display_report:
             self.report_header(start_time)
@@ -82,13 +82,26 @@ class HistoryCommand:
                     "\nA network error prevented the balances retrieval to complete. See logs for more details."
                 )
                 raise
-            perf = await PerformanceMetrics.create(symbol, cur_trades, cur_balances)
+            connector = self.trading_core.connector_manager.connectors.get(market)
+            perf = await PerformanceMetrics.create(
+                symbol,
+                cur_trades,
+                cur_balances,
+                connector=connector,
+                require_connector_spot=True,
+            )
             if display_report:
                 self.report_performance_by_market(market, symbol, perf, precision)
             return_pcts.append(perf.return_pct)
-        avg_return = sum(return_pcts) / len(return_pcts) if len(return_pcts) > 0 else s_decimal_0
+        if any(value is None for value in return_pcts):
+            avg_return = None
+        else:
+            avg_return = sum(return_pcts) / len(return_pcts) if return_pcts else s_decimal_0
         if display_report and len(return_pcts) > 1:
-            self.notify(f"\nAveraged Return = {avg_return:.2%}")
+            if avg_return is None:
+                self.notify("\nAveraged Return = N/A (PRICE_UNAVAILABLE)")
+            else:
+                self.notify(f"\nAveraged Return = {avg_return:.2%}")
         return avg_return
 
     def report_header(self,  # type: HummingbotApplication
@@ -145,29 +158,41 @@ class HistoryCommand:
              PerformanceMetrics.smart_round(perf.tot_vol_quote, precision)],
             [f"{trading_pair + ' price':<17}",
              PerformanceMetrics.smart_round(perf.start_price),
-             PerformanceMetrics.smart_round(perf.cur_price),
-             PerformanceMetrics.smart_round(perf.cur_price - perf.start_price)],
+             PerformanceMetrics.smart_round(perf.cur_price)
+             if perf.valuation_available else perf.valuation_status,
+             PerformanceMetrics.smart_round(perf.cur_price - perf.start_price)
+             if perf.valuation_available else perf.valuation_status],
             [f"{'Base asset %':<17}", "-", "-", "-"] if market in AllConnectorSettings.get_derivative_names() else  # No base asset for derivatives because they are margined
             [f"{'Base asset %':<17}",
-             f"{perf.start_base_ratio_pct:.2%}",
-             f"{perf.cur_base_ratio_pct:.2%}",
-             f"{perf.cur_base_ratio_pct - perf.start_base_ratio_pct:.2%}"],
+             f"{perf.start_base_ratio_pct:.2%}" if perf.valuation_available else perf.valuation_status,
+             f"{perf.cur_base_ratio_pct:.2%}" if perf.valuation_available else perf.valuation_status,
+             f"{perf.cur_base_ratio_pct - perf.start_base_ratio_pct:.2%}"
+             if perf.valuation_available else perf.valuation_status],
         ]
         assets_df: pd.DataFrame = pd.DataFrame(data=assets_data, columns=assets_columns)
         lines.extend(["", "  Assets:"] + ["    " + line for line in assets_df.to_string(index=False).split("\n")])
 
         perf_data = [
-            ["Hold portfolio value    ", f"{PerformanceMetrics.smart_round(perf.hold_value, precision)} {quote}"],
-            ["Current portfolio value ", f"{PerformanceMetrics.smart_round(perf.cur_value, precision)} {quote}"],
-            ["Trade P&L               ", f"{PerformanceMetrics.smart_round(perf.trade_pnl, precision)} {quote}"]
+            ["Hold portfolio value    ",
+             f"{PerformanceMetrics.smart_round(perf.hold_value, precision)} {quote}"
+             if perf.valuation_available else f"N/A ({perf.valuation_status})"],
+            ["Current portfolio value ",
+             f"{PerformanceMetrics.smart_round(perf.cur_value, precision)} {quote}"
+             if perf.valuation_available else f"N/A ({perf.valuation_status})"],
+            ["Trade P&L               ",
+             f"{PerformanceMetrics.smart_round(perf.trade_pnl, precision)} {quote}"
+             if perf.valuation_available else f"N/A ({perf.valuation_status})"]
         ]
         perf_data.extend(
             ["Fees paid               ", f"{PerformanceMetrics.smart_round(fee_amount, precision)} {fee_token}"]
             for fee_token, fee_amount in perf.fees.items()
         )
         perf_data.extend(
-            [["Total P&L               ", f"{PerformanceMetrics.smart_round(perf.total_pnl, precision)} {quote}"],
-             ["Return %                ", f"{perf.return_pct:.2%}"]]
+            [["Total P&L               ",
+              f"{PerformanceMetrics.smart_round(perf.total_pnl, precision)} {quote}"
+              if perf.valuation_available else f"N/A ({perf.valuation_status})"],
+             ["Return %                ",
+              f"{perf.return_pct:.2%}" if perf.valuation_available else perf.valuation_status]]
         )
         perf_df: pd.DataFrame = pd.DataFrame(data=perf_data)
         lines.extend(["", "  Performance:"] +

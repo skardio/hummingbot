@@ -1,11 +1,12 @@
 import logging
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from hummingbot.connector.utils import combine_to_hb_trading_pair, split_hb_trading_pair
-from hummingbot.core.data_type.common import PositionAction, TradeType
+from hummingbot.core.data_type.common import PositionAction, PriceType, TradeType
 from hummingbot.core.data_type.trade_fee import DeductedFromReturnsTradeFee, TokenAmount
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 from hummingbot.logger import HummingbotLogger
@@ -13,6 +14,8 @@ from hummingbot.model.trade_fill import TradeFill
 
 s_decimal_0 = Decimal("0")
 s_decimal_nan = Decimal("NaN")
+SPOT_PRICE_MAX_AGE_SECONDS = 30.0
+PRICE_UNAVAILABLE = "PRICE_UNAVAILABLE"
 
 
 @dataclass
@@ -40,21 +43,27 @@ class PerformanceMetrics:
     cur_base_bal: Decimal = s_decimal_0
     cur_quote_bal: Decimal = s_decimal_0
     start_price: Decimal = s_decimal_0
-    cur_price: Decimal = s_decimal_0
+    cur_price: Optional[Decimal] = None
     start_base_ratio_pct: Decimal = s_decimal_0
     cur_base_ratio_pct: Decimal = s_decimal_0
 
-    hold_value: Decimal = s_decimal_0
-    cur_value: Decimal = s_decimal_0
-    trade_pnl: Decimal = s_decimal_0
+    hold_value: Optional[Decimal] = None
+    cur_value: Optional[Decimal] = None
+    trade_pnl: Optional[Decimal] = None
 
     fee_in_quote: Decimal = s_decimal_0
-    total_pnl: Decimal = s_decimal_0
-    return_pct: Decimal = s_decimal_0
+    total_pnl: Optional[Decimal] = None
+    return_pct: Optional[Decimal] = None
+    valuation_available: bool = True
+    valuation_status: str = "AVAILABLE"
+    fee_valuation_available: bool = True
 
     def __init__(self):
         # fees is a dictionary of token and total fee amount paid in that token.
         self.fees: Dict[str, Decimal] = defaultdict(lambda: s_decimal_0)
+        self.valuation_available = True
+        self.valuation_status = "AVAILABLE"
+        self.fee_valuation_available = True
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -66,9 +75,17 @@ class PerformanceMetrics:
     async def create(cls,
                      trading_pair: str,
                      trades: List[Any],
-                     current_balances: Dict[str, Decimal]) -> 'PerformanceMetrics':
+                     current_balances: Dict[str, Decimal],
+                     connector: Optional[Any] = None,
+                     require_connector_spot: bool = False) -> 'PerformanceMetrics':
         performance = PerformanceMetrics()
-        await performance._initialize_metrics(trading_pair, trades, current_balances)
+        await performance._initialize_metrics(
+            trading_pair,
+            trades,
+            current_balances,
+            connector,
+            require_connector_spot,
+        )
         return performance
 
     @staticmethod
@@ -224,7 +241,14 @@ class PerformanceMetrics:
             impact = Decimal(str(trade.amount)) * Decimal(str(trade.price)) * fee_percent * Decimal("-1")
         return impact
 
-    async def _calculate_fees(self, quote: str, trades: List[Any]):
+    async def _calculate_fees(
+        self,
+        quote: str,
+        trades: List[Any],
+        base: Optional[str] = None,
+        connector_spot_price: Optional[Decimal] = None,
+        require_connector_base_rate: bool = False,
+    ):
         for trade in trades:
             fee_percent = None
             trade_price = None
@@ -251,16 +275,28 @@ class PerformanceMetrics:
         for fee_token, fee_amount in self.fees.items():
             if fee_token == quote:
                 self.fee_in_quote += fee_amount
+            elif require_connector_base_rate and fee_token == base:
+                if fee_amount == 0:
+                    continue
+                elif connector_spot_price is not None:
+                    self.fee_in_quote += fee_amount * connector_spot_price
+                else:
+                    self.fee_valuation_available = False
+                    self.logger().warning(
+                        f"Could not value {fee_token} fee with connector spot price; "
+                        "PNL value is unavailable."
+                    )
             else:
                 rate_pair: str = combine_to_hb_trading_pair(fee_token, quote)
                 last_price = await RateOracle.get_instance().stored_or_live_rate(rate_pair)
                 if last_price is not None:
                     self.fee_in_quote += fee_amount * last_price
-                else:
+                elif fee_amount != 0:
                     self.logger().warning(
                         f"Could not find exchange rate for {rate_pair} "
                         f"using {RateOracle.get_instance()}. PNL value will be inconsistent."
                     )
+                    self.fee_valuation_available = False
 
     def _calculate_trade_pnl(self, buys: list, sells: list):
         self.trade_pnl = self.cur_value - self.hold_value
@@ -284,10 +320,87 @@ class PerformanceMetrics:
 
             self.trade_pnl = Decimal(str(sum(self.derivative_pnl(long, short))))
 
+    @staticmethod
+    def _finite_positive_decimal(value: Any) -> Optional[Decimal]:
+        try:
+            decimal_value = Decimal(str(value))
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+        return decimal_value if decimal_value.is_finite() and decimal_value > 0 else None
+
+    @classmethod
+    def _connector_price_is_fresh(
+        cls,
+        connector: Any,
+        trading_pair: str,
+        max_age_seconds: float = SPOT_PRICE_MAX_AGE_SECONDS,
+    ) -> bool:
+        now = time.time()
+        evidence_ages: List[float] = []
+        try:
+            tracker = getattr(connector, "order_book_tracker", None)
+            if tracker is not None and hasattr(tracker, "is_order_book_valid"):
+                if not tracker.is_order_book_valid(trading_pair):
+                    return False
+
+            data_source = getattr(tracker, "data_source", None)
+            last_ws_update_age = getattr(data_source, "last_ws_update_age", None)
+            if callable(last_ws_update_age):
+                age = last_ws_update_age(trading_pair)
+                if age is not None:
+                    evidence_ages.append(float(age))
+
+            try:
+                order_book = connector.get_order_book(trading_pair)
+            except Exception:
+                return False
+            if order_book is None:
+                return False
+            for uid in (
+                getattr(order_book, "snapshot_uid", 0),
+                getattr(order_book, "last_diff_uid", 0),
+            ):
+                numeric_uid = int(uid or 0)
+                if 10 ** 12 <= numeric_uid < 10 ** 14:
+                    evidence_ages.append(now - numeric_uid / 1000.0)
+                elif 10 ** 9 <= numeric_uid < 10 ** 11:
+                    evidence_ages.append(now - numeric_uid)
+
+            perf_counter = time.perf_counter()
+            for perf_timestamp in (
+                getattr(order_book, "last_applied_trade", None),
+                getattr(order_book, "last_trade_price_rest_updated", None),
+            ):
+                if perf_timestamp is not None and float(perf_timestamp) > 0:
+                    evidence_ages.append(perf_counter - float(perf_timestamp))
+        except (AttributeError, ArithmeticError, TypeError, ValueError):
+            pass
+
+        valid_ages = [age for age in evidence_ages if age >= -5]
+        return bool(valid_ages) and min(valid_ages) <= max_age_seconds
+
+    @classmethod
+    def get_connector_spot_price(
+        cls,
+        connector: Any,
+        trading_pair: str,
+    ) -> Tuple[Optional[Decimal], str]:
+        if not cls._connector_price_is_fresh(connector, trading_pair):
+            return None, PRICE_UNAVAILABLE
+        try:
+            price = cls._finite_positive_decimal(
+                connector.get_price_by_type(trading_pair, PriceType.MidPrice)
+            )
+        except Exception:
+            return None, PRICE_UNAVAILABLE
+        return (price, "AVAILABLE") if price is not None else (None, PRICE_UNAVAILABLE)
+
     async def _initialize_metrics(self,
                                   trading_pair: str,
                                   trades: List[Any],
-                                  current_balances: Dict[str, Decimal]):
+                                  current_balances: Dict[str, Decimal],
+                                  connector: Optional[Any] = None,
+                                  require_connector_spot: bool = False):
         """
         Calculates PnL, fees, Return % and etc...
         :param trading_pair: the trading market to get performance metrics
@@ -308,9 +421,41 @@ class PerformanceMetrics:
         self.start_quote_bal = self.cur_quote_bal - self.tot_vol_quote
 
         self.start_price = Decimal(str(trades[0].price))
-        self.cur_price = await RateOracle.get_instance().stored_or_live_rate(trading_pair)
-        if self.cur_price is None:
-            self.cur_price = Decimal(str(trades[-1].price))
+        derivatives = self._are_derivatives(trades)
+        require_connector_base_rate = not derivatives and (
+            connector is not None or require_connector_spot
+        )
+        if require_connector_base_rate:
+            self.cur_price, self.valuation_status = self.get_connector_spot_price(
+                connector, trading_pair
+            )
+            self.valuation_available = self.cur_price is not None
+        else:
+            self.cur_price = await RateOracle.get_instance().stored_or_live_rate(trading_pair)
+            if self.cur_price is None:
+                self.cur_price = Decimal(str(trades[-1].price))
+            self.valuation_available = self.cur_price is not None
+            self.valuation_status = "AVAILABLE" if self.valuation_available else PRICE_UNAVAILABLE
+
+        await self._calculate_fees(
+            quote,
+            trades,
+            base=base,
+            connector_spot_price=self.cur_price if require_connector_base_rate else None,
+            require_connector_base_rate=require_connector_base_rate,
+        )
+
+        if not self.valuation_available or not self.fee_valuation_available:
+            self.valuation_available = False
+            self.valuation_status = PRICE_UNAVAILABLE
+            self.cur_price = None
+            self.hold_value = None
+            self.cur_value = None
+            self.trade_pnl = None
+            self.total_pnl = None
+            self.return_pct = None
+            return
+
         self.start_base_ratio_pct = self.divide(self.start_base_bal * self.start_price,
                                                 (self.start_base_bal * self.start_price) + self.start_quote_bal)
         self.cur_base_ratio_pct = self.divide(self.cur_base_bal * self.cur_price,
@@ -319,8 +464,6 @@ class PerformanceMetrics:
         self.hold_value = (self.start_base_bal * self.cur_price) + self.start_quote_bal
         self.cur_value = (self.cur_base_bal * self.cur_price) + self.cur_quote_bal
         self._calculate_trade_pnl(buys, sells)
-
-        await self._calculate_fees(quote, trades)
 
         self.total_pnl = self.trade_pnl - self.fee_in_quote
         self.return_pct = self.divide(self.total_pnl, self.hold_value)

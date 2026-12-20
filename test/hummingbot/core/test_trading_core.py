@@ -13,6 +13,7 @@ from hummingbot.connector.connector_metrics_collector import DummyMetricsCollect
 from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.core.clock import Clock
 from hummingbot.core.trading_core import StrategyType, TradingCore
+from hummingbot.core.utils.kill_switch import ActiveKillSwitch
 from hummingbot.exceptions import InvalidScriptModule
 from hummingbot.model.trade_fill import TradeFill
 from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
@@ -630,6 +631,48 @@ class TradingCoreTest(IsolatedAsyncioWrapperTestCase):
                 # Verify
                 self.assertEqual(result, Decimal("5.0"))
                 mock_calc_perf.assert_called_once_with(mock_trades)
+
+    @patch("hummingbot.core.trading_core.PerformanceMetrics")
+    async def test_calculate_profitability_with_unavailable_price_is_safe(self, mock_perf_metrics):
+        self.trading_core.markets_recorder = Mock()
+        self.trading_core.trade_fill_db = Mock()
+        self.trading_core.init_time = time.time()
+        self.trading_core.strategy_file_name = "test_strategy.yml"
+        self.mock_connector.ready = True
+        self.trading_core.connector_manager.connectors["binance"] = self.mock_connector
+        mock_trade = Mock(spec=TradeFill)
+        mock_trade.market = "binance"
+        mock_trade.symbol = "BTC-USDT"
+        mock_session = Mock(spec=Session)
+        self.trading_core.trade_fill_db.get_new_session.return_value.__enter__ = Mock(
+            return_value=mock_session
+        )
+        self.trading_core.trade_fill_db.get_new_session.return_value.__exit__ = Mock(
+            return_value=None
+        )
+        unavailable = Mock(valuation_available=False, return_pct=None)
+
+        with patch.object(self.trading_core, "_get_trades_from_session", return_value=[mock_trade]):
+            with patch.object(
+                self.trading_core,
+                "calculate_performance_metrics_by_connector_pair",
+                return_value=[unavailable],
+            ):
+                self.assertIsNone(await self.trading_core.calculate_profitability())
+
+    async def test_kill_switch_skips_unavailable_profitability_without_shutdown(self):
+        self.trading_core.calculate_profitability = AsyncMock(return_value=None)
+        self.trading_core.shutdown = AsyncMock()
+        kill_switch = ActiveKillSwitch(Decimal("-5"), self.trading_core)
+
+        with patch(
+            "hummingbot.core.utils.kill_switch.asyncio.sleep",
+            new=AsyncMock(side_effect=asyncio.CancelledError),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await kill_switch.check_profitability_loop()
+
+        self.trading_core.shutdown.assert_not_awaited()
 
     @patch("hummingbot.core.trading_core.PerformanceMetrics")
     async def test_calculate_performance_metrics_by_connector_pair(self, mock_perf_metrics_class):

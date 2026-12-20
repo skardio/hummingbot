@@ -46,6 +46,14 @@ class ActiveKillSwitch(KillSwitch):
             try:
                 self._profitability: Decimal = await self._trading_core.calculate_profitability()
 
+                if self._profitability is None:
+                    self.logger().warning(
+                        "Kill switch profitability unavailable (PRICE_UNAVAILABLE); "
+                        "skipping this evaluation without stopping the bot."
+                    )
+                    await asyncio.sleep(self._update_interval)
+                    continue
+
                 # Stop the bot if losing too much money, or if gained a certain amount of profit
                 if (self._profitability <= self._kill_switch_rate < Decimal("0.0")) or \
                         (self._profitability >= self._kill_switch_rate > Decimal("0.0")):
