@@ -13006,6 +13006,73 @@ class MultiCoinGridController(ControllerBase):
             and trend.has_sufficient_data
         )
 
+    @staticmethod
+    def _status_decimal(value: Any) -> Optional[Decimal]:
+        if value is None:
+            return None
+        try:
+            parsed = Decimal(str(value))
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+        return parsed if parsed.is_finite() else None
+
+    def _executor_pnl_denominator_quote(self, executor_info) -> Optional[Decimal]:
+        custom_info = getattr(executor_info, "custom_info", None)
+        if not isinstance(custom_info, dict):
+            return None
+        realized_buy = self._status_decimal(custom_info.get("realized_buy_size_quote"))
+        position_size = self._status_decimal(custom_info.get("position_size_quote"))
+        if realized_buy is None and position_size is None:
+            return None
+        denominator = (realized_buy or Decimal("0")) + (position_size or Decimal("0"))
+        return denominator if denominator > 0 else None
+
+    def _executor_status_snapshot(self, executor_info, current_price: Decimal) -> Dict[str, Optional[Decimal]]:
+        custom_info = getattr(executor_info, "custom_info", None)
+        if not isinstance(custom_info, dict):
+            custom_info = {}
+        config = getattr(executor_info, "config", None)
+        barrier = getattr(config, "triple_barrier_config", None)
+
+        entry_price = self._status_decimal(custom_info.get("break_even_price"))
+        if entry_price is not None and entry_price <= 0:
+            entry_price = None
+        position_cost = self._status_decimal(custom_info.get("position_size_quote"))
+        position_fees = self._status_decimal(custom_info.get("position_fees_quote"))
+        position_pnl = self._status_decimal(custom_info.get("position_pnl_quote"))
+        position_pct = self._status_decimal(custom_info.get("position_pnl_pct"))
+        stop_pct = self._status_decimal(getattr(barrier, "stop_loss", None))
+
+        position_value = None
+        if position_cost is not None and position_pnl is not None and position_fees is not None:
+            position_value = position_cost + position_pnl + position_fees
+
+        stop_price = None
+        if (
+            entry_price is not None
+            and stop_pct is not None
+            and position_cost is not None
+            and position_cost > 0
+            and position_fees is not None
+        ):
+            fee_ratio = position_fees / position_cost
+            stop_price = entry_price * (Decimal("1") - stop_pct + fee_ratio)
+
+        executor_pnl = self._status_decimal(getattr(executor_info, "net_pnl_quote", None))
+        executor_pct = self._status_decimal(getattr(executor_info, "net_pnl_pct", None))
+        return {
+            "entry_price": entry_price,
+            "current_price": current_price if current_price > 0 else None,
+            "stop_pct": stop_pct,
+            "stop_price": stop_price,
+            "executor_pnl": executor_pnl,
+            "executor_pct": executor_pct,
+            "position_value": position_value,
+            "position_cost": position_cost,
+            "position_pnl": position_pnl,
+            "position_pct": position_pct,
+        }
+
     def to_format_status(self) -> List[str]:
         """
         Format status for display in Hummingbot UI
@@ -13080,48 +13147,75 @@ class MultiCoinGridController(ControllerBase):
                 status.append(f"║ Active Coin: {self.active_coin:12} | Trend: {trend.trend_pct:+6.2f}%          ║")
                 status.append(f"║ Price: {qs}{trend.current_price:8.4f}                                     ║")
 
-                # Phase 1.1: Show entry price and stop-loss status
-                entry_price = self.entry_prices.get(self.active_coin)
-                if entry_price:
-                    loss_pct = float((Decimal(str(trend.current_price)) - entry_price) / entry_price * 100)
-                    if self.config.stop_loss_pct is not None:
-                        stop_loss_pct = float(self.config.stop_loss_pct * 100)
-                        stop_loss_price = entry_price * (Decimal('1') - self.config.stop_loss_pct)
-                        status.append(
-                            f"║ Entry: {qs}{entry_price:.4f} | Stop-Loss: {qs}{stop_loss_price:.4f} (-{stop_loss_pct:.2f}%) ║")
-                    else:
-                        status.append(
-                            f"║ Entry: {qs}{entry_price:.4f} | Stop-Loss: DISABLED                 ║")
-                    status.append(
-                        f"║ Current P&L: {loss_pct:+.2f}% from entry                              ║")
-
-                # Show executor P&L if available
                 if self.active_executor_id:
                     executor_info = next(
                         (e for e in self.executors_info if e.id == self.active_executor_id),
                         None
                     )
                     if executor_info:
-                        pnl_quote = executor_info.net_pnl_quote
-                        pnl_pct = float(executor_info.net_pnl_pct) * 100  # Convert fraction to percentage
+                        current_price = self._status_decimal(trend.current_price) or Decimal("0")
+                        snapshot = self._executor_status_snapshot(executor_info, current_price)
+
+                        def display(value, places=4):
+                            return f"{value:.{places}f}" if value is not None else "N/A"
+
+                        entry_display = display(snapshot["entry_price"])
+                        price_display = display(snapshot["current_price"])
+                        stop_pct_display = (
+                            f"{snapshot['stop_pct'] * 100:.2f}%"
+                            if snapshot["stop_pct"] is not None else "N/A"
+                        )
+                        stop_price_display = display(snapshot["stop_price"])
+                        pnl_quote = snapshot["executor_pnl"]
+                        pnl_pct = snapshot["executor_pct"]
                         fees = executor_info.cum_fees_quote
                         filled = executor_info.filled_amount_quote
 
-                        # Format P&L with emoji
-                        if pnl_quote > 0:
+                        if pnl_quote is not None and pnl_quote > 0:
                             pnl_emoji = "💰"
-                        elif pnl_quote < 0:
+                        elif pnl_quote is not None and pnl_quote < 0:
                             pnl_emoji = "📉"
                         else:
                             pnl_emoji = "➖"
 
-                        status.append(f"║ {pnl_emoji} P&L: {qs}{pnl_quote:+.2f} ({pnl_pct:+.2f}%) | Fees: {qs}{fees:.2f} ║")
+                        status.append(
+                            f"║ Avg Entry: {qs}{entry_display} | Connector Price: {qs}{price_display} ║"
+                        )
+                        status.append(
+                            f"║ Grid SL: {stop_pct_display} | Indicative SL: {qs}{stop_price_display} ║"
+                        )
+                        status.append(
+                            f"║ Controls: config SL {float(self.config.stop_loss_pct or 0) * 100:.2f}% | "
+                            f"PRM ATR {self.config.atr_stop_multiplier:.1f}× ║"
+                        )
+                        pnl_quote_display = (
+                            f"{qs}{pnl_quote:+.2f}" if pnl_quote is not None else "N/A"
+                        )
+                        pnl_pct_display = (
+                            f"{pnl_pct * 100:+.2f}%" if pnl_pct is not None else "N/A"
+                        )
+                        position_display = display(snapshot["position_value"], 2)
+                        status.append(
+                            f"║ {pnl_emoji} Executor P&L: {pnl_quote_display} ({pnl_pct_display}) | "
+                            f"Fees: {qs}{fees:.2f} ║"
+                        )
+                        pair_exposure = self.current_exposure_per_coin.get(
+                            self.active_coin, Decimal("0")
+                        )
+                        status.append(
+                            f"║ Open Position: {qs}{position_display} | Reserved Exposure: "
+                            f"{qs}{pair_exposure:.2f} ║"
+                        )
                         if filled > 0:
                             status.append(f"║ 📊 Volume Traded: {qs}{filled:.2f}                              ║")
 
                         # MONITORING FIX: Log executor P&L to log file so collector can find it
-                        self.logger().info(
-                            f"📊 MONITORING: Executor P&L: {qs}{pnl_quote:+.2f} ({pnl_pct:+.2f}%) | Active Coin: {self.active_coin or 'None'}")  # noqa: E501
+                        if pnl_quote is not None and pnl_pct is not None:
+                            self.logger().info(
+                                f"📊 MONITORING: Executor P&L: {qs}{pnl_quote:+.2f} "
+                                f"({pnl_pct * 100:+.2f}%) | Active Coin: "
+                                f"{self.active_coin or 'None'}"
+                            )
         else:
             status.append("║ Active Coin: None (waiting for opportunity)                  ║")
 
@@ -13130,8 +13224,16 @@ class MultiCoinGridController(ControllerBase):
             total_pnl_quote = sum(Decimal(str(e.net_pnl_quote)) for e in self.executors_info)
             total_fees = sum(Decimal(str(e.cum_fees_quote)) for e in self.executors_info)
             total_volume = sum(Decimal(str(e.filled_amount_quote)) for e in self.executors_info)
-            # Calculate correct P&L percentage: (total_pnl / total_volume) * 100
-            total_pnl_pct = (total_pnl_quote / total_volume * Decimal("100")) if total_volume > 0 else Decimal("0")
+            denominators = [
+                self._executor_pnl_denominator_quote(executor)
+                for executor in self.executors_info
+            ]
+            total_pnl_pct = (
+                total_pnl_quote / sum(denominators, Decimal("0")) * Decimal("100")
+                if all(value is not None for value in denominators)
+                and sum(denominators, Decimal("0")) > 0
+                else None
+            )
 
             if total_volume > 0:
                 if total_pnl_quote > 0:
@@ -13141,17 +13243,22 @@ class MultiCoinGridController(ControllerBase):
                 else:
                     total_emoji = "➖"
 
+                total_pct_display = (
+                    f"{total_pnl_pct:+.2f}%" if total_pnl_pct is not None else "N/A"
+                )
                 status.append(
-                    f"║ {total_emoji} Total P&L: {qs}{total_pnl_quote:+.2f} ({total_pnl_pct:+.2f}%) | Fees: {qs}{total_fees:.2f} ║")  # noqa: E501
+                    f"║ {total_emoji} Total P&L: {qs}{total_pnl_quote:+.2f} "
+                    f"({total_pct_display}) | Fees: {qs}{total_fees:.2f} ║"
+                )
                 status.append(f"║ 📊 Total Volume: {qs}{total_volume:.2f} ({len(self.executors_info)} executor(s)) ║")
 
                 # MONITORING FIX: Log P&L to log file so collector can find it
-                self.logger().info(
-                    f"📊 MONITORING: Total P&L: {qs}{
-                        total_pnl_quote:+.2f} ({
-                        total_pnl_pct:+.2f}%) | Active Coin: {
-                        self.active_coin or 'None'} | Exposure: {qs}{
-                        self.total_exposure:.2f}")
+                if total_pnl_pct is not None:
+                    self.logger().info(
+                        f"📊 MONITORING: Total P&L: {qs}{total_pnl_quote:+.2f} "
+                        f"({total_pnl_pct:+.2f}%) | Active Coin: "
+                        f"{self.active_coin or 'None'} | Exposure: {qs}{self.total_exposure:.2f}"
+                    )
 
         # Time since last switch
         if self.last_switch_time > 0:
