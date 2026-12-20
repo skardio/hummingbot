@@ -13020,14 +13020,28 @@ class MultiCoinGridController(ControllerBase):
         custom_info = getattr(executor_info, "custom_info", None)
         if not isinstance(custom_info, dict):
             return None
-        realized_buy = self._status_decimal(custom_info.get("realized_buy_size_quote"))
-        position_size = self._status_decimal(custom_info.get("position_size_quote"))
-        if realized_buy is None and position_size is None:
+        denominator = self._status_decimal(
+            custom_info.get("net_pnl_pct_denominator_quote")
+        )
+        if denominator is None:
             return None
-        denominator = (realized_buy or Decimal("0")) + (position_size or Decimal("0"))
         return denominator if denominator > 0 else None
 
-    def _executor_status_snapshot(self, executor_info, current_price: Decimal) -> Dict[str, Optional[Decimal]]:
+    @staticmethod
+    def _executor_has_no_status_exposure(executor_info) -> bool:
+        custom_info = getattr(executor_info, "custom_info", None)
+        if not isinstance(custom_info, dict):
+            return False
+        values = (
+            custom_info.get("realized_buy_size_quote"),
+            custom_info.get("position_size_quote"),
+            custom_info.get("position_pnl_quote"),
+            getattr(executor_info, "net_pnl_quote", None),
+            getattr(executor_info, "filled_amount_quote", None),
+        )
+        return all(MultiCoinGridController._status_decimal(value) == 0 for value in values)
+
+    def _executor_status_snapshot(self, executor_info) -> Dict[str, Optional[Decimal]]:
         custom_info = getattr(executor_info, "custom_info", None)
         if not isinstance(custom_info, dict):
             custom_info = {}
@@ -13042,6 +13056,9 @@ class MultiCoinGridController(ControllerBase):
         position_pnl = self._status_decimal(custom_info.get("position_pnl_quote"))
         position_pct = self._status_decimal(custom_info.get("position_pnl_pct"))
         stop_pct = self._status_decimal(getattr(barrier, "stop_loss", None))
+        current_price = self._status_decimal(custom_info.get("position_mid_price"))
+        if current_price is not None and current_price <= 0:
+            current_price = None
 
         position_value = None
         if position_cost is not None and position_pnl is not None and position_fees is not None:
@@ -13062,7 +13079,7 @@ class MultiCoinGridController(ControllerBase):
         executor_pct = self._status_decimal(getattr(executor_info, "net_pnl_pct", None))
         return {
             "entry_price": entry_price,
-            "current_price": current_price if current_price > 0 else None,
+            "current_price": current_price,
             "stop_pct": stop_pct,
             "stop_price": stop_price,
             "executor_pnl": executor_pnl,
@@ -13153,8 +13170,7 @@ class MultiCoinGridController(ControllerBase):
                         None
                     )
                     if executor_info:
-                        current_price = self._status_decimal(trend.current_price) or Decimal("0")
-                        snapshot = self._executor_status_snapshot(executor_info, current_price)
+                        snapshot = self._executor_status_snapshot(executor_info)
 
                         def display(value, places=4):
                             return f"{value:.{places}f}" if value is not None else "N/A"
@@ -13224,13 +13240,17 @@ class MultiCoinGridController(ControllerBase):
             total_pnl_quote = sum(Decimal(str(e.net_pnl_quote)) for e in self.executors_info)
             total_fees = sum(Decimal(str(e.cum_fees_quote)) for e in self.executors_info)
             total_volume = sum(Decimal(str(e.filled_amount_quote)) for e in self.executors_info)
-            denominators = [
-                self._executor_pnl_denominator_quote(executor)
-                for executor in self.executors_info
-            ]
+            denominators = []
+            denominator_missing = False
+            for executor in self.executors_info:
+                denominator = self._executor_pnl_denominator_quote(executor)
+                if denominator is not None:
+                    denominators.append(denominator)
+                elif not self._executor_has_no_status_exposure(executor):
+                    denominator_missing = True
             total_pnl_pct = (
                 total_pnl_quote / sum(denominators, Decimal("0")) * Decimal("100")
-                if all(value is not None for value in denominators)
+                if not denominator_missing
                 and sum(denominators, Decimal("0")) > 0
                 else None
             )

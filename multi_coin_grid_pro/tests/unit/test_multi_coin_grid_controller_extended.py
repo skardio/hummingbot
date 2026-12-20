@@ -383,7 +383,7 @@ class TestMultiCoinGridControllerExtended:
         controller.trend_calculator.get_trend = Mock(
             return_value=SimpleNamespace(
                 symbol="EDGE-USDT",
-                current_price=Decimal("0.2059"),
+                current_price=Decimal("0.9999"),
                 trend_pct=Decimal("1.2"),
                 has_sufficient_data=True,
             )
@@ -397,17 +397,19 @@ class TestMultiCoinGridControllerExtended:
                 id="edge-executor",
                 config=config,
                 is_active=True,
-                net_pnl_quote=Decimal("-0.12"),
-                net_pnl_pct=Decimal("-0.006"),
+                net_pnl_quote=Decimal("-0.157924"),
+                net_pnl_pct=Decimal("-0.007513"),
                 cum_fees_quote=Decimal("0.02"),
                 filled_amount_quote=Decimal("21.04"),
                 custom_info={
                     "break_even_price": Decimal("0.20725"),
-                    "position_size_quote": Decimal("21.02"),
+                    "position_size_quote": Decimal("21.0189"),
                     "position_fees_quote": Decimal("0.02104"),
-                    "position_pnl_quote": Decimal("-0.12"),
-                    "position_pnl_pct": Decimal("-0.0057"),
+                    "position_pnl_quote": Decimal("-0.157924"),
+                    "position_pnl_pct": Decimal("-0.007513"),
+                    "position_mid_price": Decimal("0.2059"),
                     "realized_buy_size_quote": Decimal("0"),
+                    "net_pnl_pct_denominator_quote": Decimal("21.039989"),
                 },
             )
         ]
@@ -417,8 +419,8 @@ class TestMultiCoinGridControllerExtended:
         assert "Avg Entry: €0.2072 | Connector Price: €0.2059" in rendered
         assert "Grid SL: 2.00% | Indicative SL: €0.2033" in rendered
         assert "config SL 5.00% | PRM ATR" in rendered
-        assert "Executor P&L: €-0.12 (-0.60%)" in rendered
-        assert "Open Position: €20.92 | Reserved Exposure: €31.82" in rendered
+        assert "Executor P&L: €-0.16 (-0.75%)" in rendered
+        assert "Open Position: €20.88 | Reserved Exposure: €31.82" in rendered
 
     def test_status_pending_buy_and_missing_config_show_na(self, controller):
         controller.active_coin = "EDGE-USDT"
@@ -446,14 +448,16 @@ class TestMultiCoinGridControllerExtended:
                     "position_fees_quote": Decimal("0"),
                     "position_pnl_quote": Decimal("0"),
                     "position_pnl_pct": Decimal("0"),
+                    "position_mid_price": None,
                     "realized_buy_size_quote": Decimal("0"),
+                    "net_pnl_pct_denominator_quote": Decimal("0"),
                 },
             )
         ]
 
         rendered = "\n".join(controller.to_format_status())
 
-        assert "Avg Entry: €N/A | Connector Price: €0.2059" in rendered
+        assert "Avg Entry: €N/A | Connector Price: €N/A" in rendered
         assert "Grid SL: N/A | Indicative SL: €N/A" in rendered
         assert "Open Position: €0.00 | Reserved Exposure: €31.82" in rendered
 
@@ -481,17 +485,19 @@ class TestMultiCoinGridControllerExtended:
                 "position_fees_quote": Decimal("0.0106"),
                 "position_pnl_quote": Decimal("-0.04"),
                 "position_pnl_pct": Decimal("-0.0038"),
+                "position_mid_price": Decimal("0.2089"),
             },
         )
-        first = controller._executor_status_snapshot(executor, Decimal("0.2059"))
+        first = controller._executor_status_snapshot(executor)
         executor.custom_info.update({
             "break_even_price": Decimal("0.20725"),
             "position_size_quote": Decimal("21.02"),
             "position_fees_quote": Decimal("0.02104"),
             "position_pnl_quote": Decimal("-0.12"),
             "position_pnl_pct": Decimal("-0.0057"),
+            "position_mid_price": Decimal("0.2059"),
         })
-        second = controller._executor_status_snapshot(executor, Decimal("0.2059"))
+        second = controller._executor_status_snapshot(executor)
 
         assert first["entry_price"] == Decimal("0.2088")
         assert second["entry_price"] == Decimal("0.20725")
@@ -512,10 +518,11 @@ class TestMultiCoinGridControllerExtended:
                 "position_fees_quote": Decimal("0.02"),
                 "position_pnl_quote": Decimal("-0.1"),
                 "position_pnl_pct": Decimal("-0.005"),
+                "position_mid_price": Decimal("9.95"),
             },
         )
 
-        snapshot = controller._executor_status_snapshot(executor, Decimal("9.95"))
+        snapshot = controller._executor_status_snapshot(executor)
 
         assert snapshot["stop_pct"] == Decimal("0.02")
         assert snapshot["position_value"] == Decimal("19.92")
@@ -533,6 +540,8 @@ class TestMultiCoinGridControllerExtended:
                 custom_info={
                     "realized_buy_size_quote": Decimal("50"),
                     "position_size_quote": Decimal("0"),
+                    "position_pnl_quote": Decimal("0"),
+                    "net_pnl_pct_denominator_quote": Decimal("50"),
                 },
             )
         ]
@@ -541,6 +550,84 @@ class TestMultiCoinGridControllerExtended:
 
         assert "Total P&L: €-2.00 (-4.00%)" in rendered
         assert "Total Volume: €100.00" in rendered
+
+    def test_pending_executor_without_pnl_does_not_invalidate_total_pct(self, controller):
+        controller.active_coin = None
+        controller.executors_info = [
+            SimpleNamespace(
+                id="closed",
+                net_pnl_quote=Decimal("-2"),
+                net_pnl_pct=Decimal("-0.04"),
+                cum_fees_quote=Decimal("0.5"),
+                filled_amount_quote=Decimal("100"),
+                custom_info={
+                    "realized_buy_size_quote": Decimal("50"),
+                    "position_size_quote": Decimal("0"),
+                    "position_pnl_quote": Decimal("0"),
+                    "net_pnl_pct_denominator_quote": Decimal("50"),
+                },
+            ),
+            SimpleNamespace(
+                id="pending",
+                net_pnl_quote=Decimal("0"),
+                net_pnl_pct=Decimal("0"),
+                cum_fees_quote=Decimal("0"),
+                filled_amount_quote=Decimal("0"),
+                custom_info={
+                    "realized_buy_size_quote": Decimal("0"),
+                    "position_size_quote": Decimal("0"),
+                    "position_pnl_quote": Decimal("0"),
+                    "net_pnl_pct_denominator_quote": Decimal("0"),
+                },
+            ),
+        ]
+
+        rendered = "\n".join(controller.to_format_status())
+
+        assert "Total P&L: €-2.00 (-4.00%)" in rendered
+
+    def test_total_pnl_missing_executor_denominator_is_na(self, controller):
+        controller.active_coin = None
+        controller.executors_info = [
+            SimpleNamespace(
+                id="unknown",
+                net_pnl_quote=Decimal("-2"),
+                net_pnl_pct=Decimal("-0.04"),
+                cum_fees_quote=Decimal("0.5"),
+                filled_amount_quote=Decimal("100"),
+                custom_info={},
+            )
+        ]
+
+        rendered = "\n".join(controller.to_format_status())
+
+        assert "Total P&L: €-2.00 (N/A)" in rendered
+
+    @pytest.mark.parametrize("close_type,denominator", [
+        ("POSITION_HOLD", Decimal("40")),
+        ("TAKE_PROFIT", Decimal("50")),
+    ])
+    def test_executor_snapshot_denominator_semantics(
+        self, controller, close_type, denominator
+    ):
+        controller.active_coin = None
+        controller.executors_info = [
+            SimpleNamespace(
+                id="closed",
+                close_type=SimpleNamespace(name=close_type),
+                net_pnl_quote=Decimal("-2"),
+                net_pnl_pct=Decimal("-0.05"),
+                cum_fees_quote=Decimal("0.5"),
+                filled_amount_quote=Decimal("100"),
+                custom_info={
+                    "net_pnl_pct_denominator_quote": denominator,
+                },
+            )
+        ]
+
+        assert controller._executor_pnl_denominator_quote(
+            controller.executors_info[0]
+        ) == denominator
 
     def test_to_format_status_with_total_pnl(self, controller):
         """Test status formatting with total P&L from multiple executors"""

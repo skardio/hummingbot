@@ -4914,6 +4914,8 @@ class GridExecutor(ExecutorBase):
             "break_even_price": self.position_break_even_price,
             "position_pnl_quote": self.position_pnl_quote,
             "position_pnl_pct": getattr(self, "position_pnl_pct", Decimal("0")),
+            "position_mid_price": getattr(self, "mid_price", None),
+            "net_pnl_pct_denominator_quote": self._net_pnl_pct_denominator_quote(),
             "price_reliable": self._price_reliable_for_controller(),
             "reliable_bid": reliable_bid,
             "reliable_bid_ts": float(self._strategy.current_timestamp) if reliable_bid is not None else None,
@@ -6257,7 +6259,7 @@ class GridExecutor(ExecutorBase):
         notional instead: realized buy notional plus any still-open position
         notional.
         """
-        if self.close_type == CloseType.POSITION_HOLD:
+        if getattr(self, "close_type", None) == CloseType.POSITION_HOLD:
             return self.realized_buy_size_quote
         return self.realized_buy_size_quote + self.position_size_quote
 

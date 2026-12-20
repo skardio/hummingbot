@@ -1436,6 +1436,7 @@ class TestGridExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
             }
         )
         executor = self.get_grid_executor_from_config(config)
+        executor.mid_price = Decimal("100")
         custom_info = executor.get_custom_info()
         # entry_* fields must be preserved
         self.assertEqual(custom_info["entry_trend_pct"], 9.34)
@@ -1447,6 +1448,46 @@ class TestGridExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         # runtime fields must still be present
         self.assertIn("realized_buy_size_quote", custom_info)
         self.assertIn("side", custom_info)
+        self.assertEqual(custom_info["position_mid_price"], Decimal("100"))
+        self.assertEqual(
+            custom_info["net_pnl_pct_denominator_quote"],
+            executor._net_pnl_pct_denominator_quote(),
+        )
+
+    @patch.object(GridExecutor, "get_price", MagicMock(return_value=Decimal("100")))
+    async def test_custom_info_uses_position_hold_pnl_denominator_semantics(self):
+        executor = self.get_grid_executor_from_config(GridExecutorConfig(
+            id="position-hold-denominator",
+            timestamp=123,
+            side=TradeType.BUY,
+            connector_name="binance",
+            trading_pair="ETH-USDT",
+            start_price=Decimal("90"),
+            end_price=Decimal("110"),
+            total_amount_quote=Decimal("100"),
+            min_spread_between_orders=Decimal("0.01"),
+            min_order_amount_quote=Decimal("10"),
+            max_open_orders=4,
+            limit_price=Decimal("80"),
+            triple_barrier_config=TripleBarrierConfig(
+                take_profit=Decimal("0.01"),
+                stop_loss=Decimal("0.05"),
+            ),
+        ))
+        executor.realized_buy_size_quote = Decimal("40")
+        executor.position_size_quote = Decimal("20")
+        executor.close_type = CloseType.POSITION_HOLD
+        executor.mid_price = Decimal("100")
+
+        self.assertEqual(
+            executor.get_custom_info()["net_pnl_pct_denominator_quote"],
+            Decimal("40"),
+        )
+        executor.close_type = CloseType.TAKE_PROFIT
+        self.assertEqual(
+            executor.get_custom_info()["net_pnl_pct_denominator_quote"],
+            Decimal("60"),
+        )
 
     @patch.object(GridExecutor, "get_price", MagicMock(return_value=Decimal("100")))
     async def test_get_custom_info_serializes_active_buy_fill_measurements(self):
