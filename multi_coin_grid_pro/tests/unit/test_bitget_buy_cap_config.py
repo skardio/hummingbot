@@ -28,7 +28,10 @@ def test_bitget_recovery_sampling_starts_after_first_completed_buy():
     assert config.soft_risk_baseline_fills == 4
     assert config.max_executed_buy_orders_per_executor == 2
     assert config.buy_cap_config_version == "bitget-buy-cap-v2"
-    assert config.adaptive_buy_shadow_mode is False
+    assert config.adaptive_buy_shadow_mode is True
+
+    defaults = SpotGridBitgetConfig()
+    assert defaults.adaptive_buy_shadow_mode is False
 
 
 def test_cap_and_shadow_settings_participate_in_config_hash():
