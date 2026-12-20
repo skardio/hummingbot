@@ -83,6 +83,7 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
             data_source=data_source,
         )
         connector = SimpleNamespace(
+            name=exchange,
             trading_pairs=[trading_pair],
             order_book_tracker=tracker,
         )
@@ -329,8 +330,8 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
         self.assertFalse(missing_connector.valuation_available)
         self.assertEqual(missing_connector.valuation_status, "PRICE_UNAVAILABLE")
 
-    def test_connector_freshness_supports_bitget_okx_and_kraken_books(self):
-        for exchange in ("bitget", "okx", "kraken"):
+    def test_connector_freshness_supports_timestamped_bitget_and_okx_books(self):
+        for exchange in ("bitget", "okx"):
             with self.subTest(exchange=exchange):
                 connector = self.connector(
                     "EDGE-USDT", Decimal("0.2059"), exchange=exchange
@@ -340,6 +341,54 @@ class PerformanceMetricsUnitTest(unittest.TestCase):
                 )
                 self.assertEqual(status, "AVAILABLE")
                 self.assertEqual(price, Decimal("0.2059"))
+
+    def test_recent_trade_does_not_refresh_stale_bitget_midpoint(self):
+        connector = self.connector(
+            "EDGE-USDT", Decimal("0.2059"), exchange="bitget", age=120
+        )
+        order_book = connector.get_order_book("EDGE-USDT")
+        order_book.last_applied_trade = time.perf_counter() - 1
+
+        self.assertEqual(
+            PerformanceMetrics.get_connector_spot_price(connector, "EDGE-USDT"),
+            (None, "PRICE_UNAVAILABLE"),
+        )
+
+    def test_recent_rest_last_price_does_not_refresh_stale_bitget_midpoint(self):
+        connector = self.connector(
+            "EDGE-USDT", Decimal("0.2059"), exchange="bitget", age=240
+        )
+        order_book = connector.get_order_book("EDGE-USDT")
+        order_book.last_trade_price_rest_updated = time.perf_counter() - 1
+
+        self.assertEqual(
+            PerformanceMetrics.get_connector_spot_price(connector, "EDGE-USDT"),
+            (None, "PRICE_UNAVAILABLE"),
+        )
+
+    def test_fresh_bitget_order_book_midpoint_is_available(self):
+        connector = self.connector(
+            "EDGE-USDT", Decimal("0.2059"), exchange="bitget", age=1
+        )
+
+        self.assertEqual(
+            PerformanceMetrics.get_connector_spot_price(connector, "EDGE-USDT"),
+            (Decimal("0.2059"), "AVAILABLE"),
+        )
+
+    def test_kraken_sequence_ids_are_not_treated_as_timestamps(self):
+        connector = self.connector(
+            "EDGE-USD", Decimal("0.2059"), exchange="kraken", age=1
+        )
+        order_book = connector.get_order_book("EDGE-USD")
+        order_book.snapshot_uid = 123456
+        order_book.last_diff_uid = 123999
+        order_book.last_applied_trade = time.perf_counter() - 1
+
+        self.assertEqual(
+            PerformanceMetrics.get_connector_spot_price(connector, "EDGE-USD"),
+            (None, "PRICE_UNAVAILABLE"),
+        )
 
     def test_connector_valuation_preserves_closed_position_and_residual_inventory(self):
         connector = self.connector("EDGE-USDT", Decimal("0.2053"), exchange="bitget")

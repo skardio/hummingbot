@@ -335,20 +335,11 @@ class PerformanceMetrics:
         trading_pair: str,
         max_age_seconds: float = SPOT_PRICE_MAX_AGE_SECONDS,
     ) -> bool:
-        now = time.time()
-        evidence_ages: List[float] = []
         try:
             tracker = getattr(connector, "order_book_tracker", None)
             if tracker is not None and hasattr(tracker, "is_order_book_valid"):
                 if not tracker.is_order_book_valid(trading_pair):
                     return False
-
-            data_source = getattr(tracker, "data_source", None)
-            last_ws_update_age = getattr(data_source, "last_ws_update_age", None)
-            if callable(last_ws_update_age):
-                age = last_ws_update_age(trading_pair)
-                if age is not None:
-                    evidence_ages.append(float(age))
 
             try:
                 order_book = connector.get_order_book(trading_pair)
@@ -356,28 +347,23 @@ class PerformanceMetrics:
                 return False
             if order_book is None:
                 return False
-            for uid in (
-                getattr(order_book, "snapshot_uid", 0),
-                getattr(order_book, "last_diff_uid", 0),
-            ):
-                numeric_uid = int(uid or 0)
-                if 10 ** 12 <= numeric_uid < 10 ** 14:
-                    evidence_ages.append(now - numeric_uid / 1000.0)
-                elif 10 ** 9 <= numeric_uid < 10 ** 11:
-                    evidence_ages.append(now - numeric_uid)
+            connector_name = str(getattr(connector, "name", "")).lower()
+            update_id = max(
+                int(getattr(order_book, "snapshot_uid", 0) or 0),
+                int(getattr(order_book, "last_diff_uid", 0) or 0),
+            )
+            if "bitget" in connector_name:
+                last_order_book_update = update_id / 1000.0
+            elif "okx" in connector_name:
+                last_order_book_update = float(update_id)
+            else:
+                return False
 
-            perf_counter = time.perf_counter()
-            for perf_timestamp in (
-                getattr(order_book, "last_applied_trade", None),
-                getattr(order_book, "last_trade_price_rest_updated", None),
-            ):
-                if perf_timestamp is not None and float(perf_timestamp) > 0:
-                    evidence_ages.append(perf_counter - float(perf_timestamp))
+            age = time.time() - last_order_book_update
         except (AttributeError, ArithmeticError, TypeError, ValueError):
-            pass
+            return False
 
-        valid_ages = [age for age in evidence_ages if age >= -5]
-        return bool(valid_ages) and min(valid_ages) <= max_age_seconds
+        return -5 <= age <= max_age_seconds
 
     @classmethod
     def get_connector_spot_price(
