@@ -109,7 +109,7 @@ def _shadow_executor(buy_count=2):
         }
         for index in range(buy_count)
     ]
-    held_position_orders = [
+    active_buy_orders = [
         {
             "client_order_id": f"buy-{index}",
             "trade_type": "BUY",
@@ -140,7 +140,8 @@ def _shadow_executor(buy_count=2):
             # GridExecutor normally archives a BUY only after the level's SELL
             # completes. Live completed BUYs remain in level state.
             "filled_orders": [],
-            "held_position_orders": held_position_orders,
+            "held_position_orders": [],
+            "active_buy_orders": active_buy_orders,
             "levels_by_state": {
                 "OPEN_ORDER_FILLED": [
                     {**completed_levels[0], "active_close_order": None}
@@ -184,7 +185,7 @@ def _shadow_controller(executor):
     controller.trend_calculator = MagicMock()
     controller.trend_calculator.get_trend.return_value = SimpleNamespace(
         current_price=Decimal("96"),
-        last_updated=1_700_000_000,
+        last_updated=1_800_000_012,
         candles=[SimpleNamespace()] * 288,
         trend_score=3.5,
         trend_60m=0.5,
@@ -197,7 +198,7 @@ def _shadow_controller(executor):
     )
     controller._last_detected_regime = "CHOP"
     controller.market_data_provider = MagicMock()
-    controller.market_data_provider.time.return_value = 1_700_000_000
+    controller.market_data_provider.time.return_value = 1_800_000_012
     controller.staleness_guard = MagicMock()
     controller.staleness_guard.is_data_fresh.return_value = SimpleNamespace(
         is_fresh=True,
@@ -256,6 +257,7 @@ def test_adaptive_buy_shadow_is_read_only_and_cap_is_not_a_risk_block():
     assert snapshot.strategy["position"]["executed_quote"] == "20"
     assert snapshot.strategy["position"]["executed_quote_is_complete"] is True
     assert snapshot.strategy["completed_buy_timestamp"] == 1_800_000_001
+    assert snapshot.strategy["shadow_evaluation_latency_sec"] == 11
     assert [item["executed_quote"] for item in snapshot.strategy["completed_buy_orders"]] == ["10", "10"]
     assert [item["last_fill_timestamp"] for item in snapshot.strategy["completed_buy_orders"]] == [
         1_800_000_000_000,
@@ -313,7 +315,7 @@ def test_adaptive_shadow_deduplicates_live_levels_and_archived_buy_orders():
 
 def test_adaptive_shadow_marks_level_only_fill_measurements_missing():
     executor = _shadow_executor()
-    executor.custom_info["held_position_orders"] = []
+    executor.custom_info["active_buy_orders"] = []
 
     completed = SpotGridBitgetController._completed_buy_orders(executor)
 
@@ -325,12 +327,14 @@ def test_adaptive_shadow_marks_level_only_fill_measurements_missing():
 
 def test_adaptive_shadow_missing_fill_measurements_are_not_planned_values():
     executor = _shadow_executor()
-    executor.custom_info["held_position_orders"] = []
+    executor.custom_info["active_buy_orders"] = []
     controller = _shadow_controller(executor)
 
     controller._run_adaptive_buy_shadow()
 
     snapshot = controller.decision_logger.create_snapshot.return_value
+    assert snapshot.outcome == "DATA_UNAVAILABLE"
+    assert "BUY_FILL_MEASUREMENTS_INCOMPLETE" in snapshot.strategy["data_missing"]
     assert snapshot.strategy["position"]["executed_quote"] == "0"
     assert snapshot.strategy["position"]["executed_quote_is_complete"] is False
     assert snapshot.strategy["missing_fill_measurements"] == 2
@@ -338,6 +342,26 @@ def test_adaptive_shadow_missing_fill_measurements_are_not_planned_values():
         item["executed_quote"] is None
         for item in snapshot.strategy["completed_buy_orders"]
     )
+
+
+def test_adaptive_shadow_keeps_risk_blocks_when_fill_data_missing():
+    executor = _shadow_executor()
+    executor.custom_info["active_buy_orders"] = []
+    controller = _shadow_controller(executor)
+    controller._evaluate_smart_entry_v2.return_value = {
+        "allowed": False,
+        "reason_code": "ACCEL_FALLING_KNIFE",
+        "reason": "blocked",
+        "trace": None,
+        "indicators": SimpleNamespace(rsi_14=50.0, atr_pct=1.0, wick_ratio=0.5),
+    }
+
+    controller._run_adaptive_buy_shadow()
+
+    snapshot = controller.decision_logger.create_snapshot.return_value
+    assert snapshot.outcome == "DATA_UNAVAILABLE"
+    assert "SMART_ENTRY_BLOCK" in snapshot.strategy["risk_blocks"]
+    assert "BUY_FILL_MEASUREMENTS_INCOMPLETE" in snapshot.strategy["data_missing"]
 
 
 def test_adaptive_shadow_rechecks_stable_level_after_downward_crossing():

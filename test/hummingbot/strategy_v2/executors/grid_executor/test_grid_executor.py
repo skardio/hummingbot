@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.order_candidate import OrderCandidate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.event.events import (
@@ -1447,6 +1447,73 @@ class TestGridExecutor(IsolatedAsyncioWrapperTestCase, LoggerMixinForTest):
         # runtime fields must still be present
         self.assertIn("realized_buy_size_quote", custom_info)
         self.assertIn("side", custom_info)
+
+    @patch.object(GridExecutor, "get_price", MagicMock(return_value=Decimal("100")))
+    async def test_get_custom_info_serializes_active_buy_fill_measurements(self):
+        config = GridExecutorConfig(
+            id="active-buy-info",
+            timestamp=123,
+            side=TradeType.BUY,
+            connector_name="binance",
+            trading_pair="ETH-USDT",
+            start_price=Decimal("90"),
+            end_price=Decimal("110"),
+            total_amount_quote=Decimal("100"),
+            min_spread_between_orders=Decimal("0.01"),
+            min_order_amount_quote=Decimal("9"),
+            max_open_orders=4,
+            limit_price=Decimal("80"),
+            triple_barrier_config=TripleBarrierConfig(
+                take_profit=Decimal("0.01"),
+                stop_loss=Decimal("0.05"),
+            ),
+        )
+        executor = self.get_grid_executor_from_config(config)
+        executor.grid_levels[0].active_open_order = TrackedOrder("OID-ACTIVE-BUY")
+        order = InFlightOrder(
+            client_order_id="OID-ACTIVE-BUY",
+            exchange_order_id="EX-ACTIVE-BUY",
+            trading_pair="ETH-USDT",
+            order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY,
+            amount=Decimal("1"),
+            price=Decimal("100"),
+            creation_timestamp=123,
+            initial_state=OrderState.OPEN,
+        )
+        for trade_id, timestamp, amount in (
+            ("T-1", 124.1, Decimal("0.4")),
+            ("T-2", 126.2, Decimal("0.6")),
+        ):
+            order.update_with_trade_update(TradeUpdate(
+                trade_id=trade_id,
+                client_order_id=order.client_order_id,
+                exchange_order_id=order.exchange_order_id,
+                trading_pair=order.trading_pair,
+                fill_price=order.price,
+                fill_base_amount=amount,
+                fill_quote_amount=amount * order.price,
+                fee=AddedToCostTradeFee(),
+                fill_timestamp=timestamp,
+            ))
+        executor.grid_levels[0].active_open_order.order = order
+
+        custom_info = executor.get_custom_info()
+
+        active = custom_info["active_buy_orders"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["client_order_id"], "OID-ACTIVE-BUY")
+        self.assertEqual(Decimal(active[0]["executed_amount_base"]), Decimal("1"))
+        self.assertEqual(Decimal(active[0]["executed_amount_quote"]), Decimal("100"))
+        self.assertEqual(active[0]["first_fill_timestamp"], 124100)
+        self.assertEqual(active[0]["last_fill_timestamp"], 126200)
+        self.assertTrue(active[0]["completely_filled"])
+        self.assertFalse(active[0]["partially_filled"])
+        self.assertTrue(active[0]["fill_measurement_available"])
+
+        # Archived orders are not duplicated in active_buy_orders.
+        executor._filled_orders.append(order.to_json())
+        self.assertEqual(executor.get_custom_info()["active_buy_orders"], [])
 
     def test_creating_grid_with_unsupported_stop_loss_order(self, ):
         config = GridExecutorConfig(

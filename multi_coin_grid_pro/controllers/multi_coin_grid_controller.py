@@ -11680,6 +11680,7 @@ class MultiCoinGridController(ControllerBase):
         for payload in (
             list(custom_info.get("filled_orders") or [])
             + list(custom_info.get("held_position_orders") or [])
+            + list(custom_info.get("active_buy_orders") or [])
         ):
             if not isinstance(payload, dict):
                 continue
@@ -11708,7 +11709,9 @@ class MultiCoinGridController(ControllerBase):
                     "measured_executed_quote": (
                         str(executed_quote) if executed_quote > 0 else None
                     ),
-                    "fill_measurement_available": executed_quote > 0,
+                    "fill_measurement_available": (
+                        executed_quote > 0 and bool(fill_timestamps)
+                    ),
                 })
                 completed[order_id] = order
 
@@ -11879,6 +11882,8 @@ class MultiCoinGridController(ControllerBase):
             bool(order.get("fill_measurement_available")) for order in completed_buys
         )
         missing_fill_measurements = len(completed_buys) - measured_buy_count
+        if missing_fill_measurements > 0:
+            data_missing.append("BUY_FILL_MEASUREMENTS_INCOMPLETE")
         projected_quote = executed_quote + next_level_notional
         grid_cap_quote = Decimal(str(executor.config.total_amount_quote or 0))
         current_pair_exposure = self.current_exposure_per_coin.get(symbol, Decimal("0"))
@@ -11944,6 +11949,17 @@ class MultiCoinGridController(ControllerBase):
                     if order.get("last_fill_timestamp") is not None
                 ),
                 default=None,
+            ),
+            "shadow_evaluation_latency_sec": (
+                now - max(
+                    (
+                        int(order["last_fill_timestamp"]) / 1000
+                        for order in completed_buys
+                        if order.get("last_fill_timestamp") is not None
+                    ),
+                    default=now,
+                )
+                if missing_fill_measurements == 0 else None
             ),
             "completed_buy_orders": [
                 {

@@ -4829,6 +4829,48 @@ class GridExecutor(ExecutorBase):
             "state": level.state.value,
         }
 
+    def _serialize_active_buy_orders(self) -> List[Dict]:
+        """Observation-only fill state for active BUY orders."""
+        archived_ids = {
+            str(payload.get("client_order_id") or "")
+            for payload in self._filled_orders + self._held_position_orders
+            if isinstance(payload, dict)
+        }
+        active: Dict[str, Dict] = {}
+        for level in self.grid_levels:
+            tracked = level.active_open_order
+            order = getattr(tracked, "order", None) if tracked is not None else None
+            if order is None:
+                continue
+            order_id = str(getattr(order, "client_order_id", "") or "")
+            if not order_id or order_id in archived_ids:
+                continue
+            payload = order.to_json()
+            fill_timestamps = [
+                int(fill["fill_timestamp"])
+                for fill in (payload.get("order_fills") or {}).values()
+                if isinstance(fill, dict) and fill.get("fill_timestamp") is not None
+            ]
+            amount = Decimal(str(payload.get("amount") or 0))
+            executed_base = Decimal(str(payload.get("executed_amount_base") or 0))
+            executed_quote = Decimal(str(payload.get("executed_amount_quote") or 0))
+            active[order_id] = {
+                **payload,
+                "level_id": level.id,
+                "level_price": str(level.price),
+                "planned_amount_quote": str(level.amount_quote),
+                "first_fill_timestamp": min(fill_timestamps) if fill_timestamps else None,
+                "last_fill_timestamp": max(fill_timestamps) if fill_timestamps else None,
+                "completely_filled": amount > 0 and executed_base >= amount,
+                "partially_filled": executed_base > 0 and executed_base < amount,
+                "fill_measurement_available": (
+                    executed_base > 0
+                    and executed_quote > 0
+                    and bool(fill_timestamps)
+                ),
+            }
+        return list(active.values())
+
     def get_custom_info(self) -> Dict:
         self._ensure_buy_cap_state()
         held_position_value = sum([
@@ -4851,6 +4893,7 @@ class GridExecutor(ExecutorBase):
                 key.name: [self._serialize_grid_level(lvl) for lvl in value]
                 for key, value in self.levels_by_state.items()
             },
+            "active_buy_orders": self._serialize_active_buy_orders(),
             "filled_orders": self._filled_orders,
             "held_position_orders": self._held_position_orders,
             "held_position_value": held_position_value,
