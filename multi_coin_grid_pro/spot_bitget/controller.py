@@ -10,13 +10,14 @@ Extends MultiCoinGridController with Bitget spot-specific logic:
 
 import asyncio
 from decimal import Decimal
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from hummingbot.connector.exchange.bitget import bitget_constants as CONSTANTS
 from hummingbot.connector.exchange.bitget.bitget_api_order_book_data_source import BitgetAPIOrderBookDataSource
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction
 from multi_coin_grid_pro.controllers.multi_coin_grid_controller import MultiCoinGridController
 from multi_coin_grid_pro.spot_bitget.config_schema import SpotGridBitgetConfig
+from multi_coin_grid_pro.spot_bitget.volatility import Sample, isolation_check, ticker_sample
 
 
 class SpotGridBitgetController(MultiCoinGridController):
@@ -112,7 +113,39 @@ class SpotGridBitgetController(MultiCoinGridController):
             return None
         return await connector.trading_pair_symbol_map()
 
+    def _pair_breaker_enabled(self) -> bool:
+        return (getattr(self.config, "isolated_breaker_enabled", False) is True
+                and self.config.connector_name == "bitget" and not self.config.paper_trading
+                and self.config.quote_asset == "USDT")
+
+    def _breaker_references(self) -> set:
+        regime = self.config.market_regime or {}
+        return {regime["btc_symbol"], *regime["altcoin_breadth_sample_pairs"]}
+
+    def _breaker_sample(self, price: float, now: float) -> Optional[Sample]:
+        if not self._pair_breaker_enabled():
+            return None
+        return ticker_sample(self.connector.spot_ticker_batch(), self.active_coin, price, now,
+                             self.config.max_price_age_ms, self.monitored_coins, self._breaker_references())
+
+    def _pair_breaker_duration(self, history: list, now: float) -> Tuple[int, str]:
+        if not self._pair_breaker_enabled():
+            return 0, "global_policy"
+        if now - getattr(self, "_last_pair_break_at", float("-inf")) <= self.circuit_breaker_window_seconds:
+            return 0, "repeated_shock"
+        isolated, reason = isolation_check(history, self.active_coin, self._breaker_references(),
+                                           self.circuit_breaker_window_seconds, self.circuit_breaker_threshold_pct)
+        if not isolated:
+            return 0, reason
+        duration = int(self.config.close_cooldowns.get("stop_loss_sec", 0))
+        if duration < self.circuit_breaker_window_seconds:
+            return 0, "invalid_cooldown"
+        return duration, reason
+
     def _entry_market_supported(self, symbol: str) -> bool:
+        if (self._pair_exit_pending() or symbol in self._blocked_pairs()
+                or getattr(self, "circuit_breaker_active", False) is True):
+            return False
         if self.config.connector_name.removesuffix("_paper_trade") != "bitget":
             return True
         tracker = getattr(self.connector, 'order_book_tracker', None)
@@ -335,6 +368,8 @@ class SpotGridBitgetController(MultiCoinGridController):
         lines.append("\n" + "=" * 80)
         lines.append("  BITGET SPOT GRID - STATUS")
         lines.append("=" * 80)
+
+        lines.append(f"  Breaker: {self._breaker_status()}")
 
         # Capital info
         lines.append(f"  💰 Capital: {self.config.total_amount_quote} {self.config.quote_asset}")

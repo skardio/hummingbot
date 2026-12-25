@@ -61,6 +61,7 @@ class BitgetExchange(ExchangePyBase):
         self._expected_market_amounts: Dict[str, Decimal] = {}
         self._last_traded_prices_cache: Dict[str, Tuple[float, float]] = {}
         self._last_traded_prices_cache_ttl = 3.0
+        self._spot_ticker_batch: Dict[str, Tuple[Any, Any]] = {}
         self._last_traded_prices_lock = asyncio.Lock()
 
         super().__init__(balance_asset_limit, rate_limits_share_pct)
@@ -497,6 +498,10 @@ class BitgetExchange(ExchangePyBase):
             raise IOError(f"Bitget ticker request returned an error: {payload}")
         return payload
 
+    def spot_ticker_batch(self) -> Dict[str, Tuple[Any, Any]]:
+        """Last complete response, keyed by exchange symbol. Never fetch for the breaker."""
+        return self._spot_ticker_batch.copy()
+
     async def get_last_traded_prices(self, trading_pairs: List[str] = None) -> Dict[str, float]:
         """
         Return requested prices from Bitget's all-tickers response.
@@ -534,7 +539,13 @@ class BitgetExchange(ExchangePyBase):
                 self.exchange_symbol_associated_to_pair(pair) for pair in requested_pairs
             ))
             exchange_to_pair = dict(zip(exchange_symbols, requested_pairs))
+            self._spot_ticker_batch = {}
             payload = await self._request_all_tickers()
+            self._spot_ticker_batch = {
+                row["symbol"]: (row.get("lastPr"), row.get("ts"))
+                for row in (payload.get("data") or [])
+                if isinstance(row, dict) and isinstance(row.get("symbol"), str)
+            }
             tickers = {
                 record.get("symbol"): record
                 for record in (payload.get("data") or [])

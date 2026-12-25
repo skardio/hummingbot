@@ -1,0 +1,218 @@
+"""Offline regression tests. No exchange client is started."""
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from hummingbot.connector.exchange.bitget.bitget_exchange import BitgetExchange
+from multi_coin_grid_pro.observability.console_reporter import ConsoleReporter
+from multi_coin_grid_pro.spot_bitget.controller import BitgetAPIOrderBookDataSource, SpotGridBitgetController
+from multi_coin_grid_pro.spot_bitget.volatility import isolation_check, ticker_sample
+
+PAIR = "MTX-USDT"
+REFS = {"BTC-USDT", "ETH-USDT", "SOL-USDT", "BNB-USDT", "AVAX-USDT", "LINK-USDT"}
+POOL = [PAIR, "OTHER-USDT"]
+
+
+def batch(price, now):
+    rows = {p.replace("-", ""): ("100", str(now * 1000)) for p in REFS.union(POOL)}
+    rows["MTXUSDT"] = (str(price), str(now * 1000))
+    return rows
+
+
+class TestEvidence(unittest.TestCase):
+    def test_bad_evidence(self):
+        for bad in (("100", 964999), ("100", 1000001), ("100", 997999), (0, 1000000),
+                    ("nan", 1000000), ("inf", 1000000), ("100", None), None):
+            with self.subTest(bad=bad):
+                rows = batch(100, 1000)
+                rows["ETHUSDT"] = bad
+                self.assertIsNone(ticker_sample(rows, PAIR, 100, 1000, 35000, POOL, REFS))
+        self.assertIsNone(ticker_sample(batch(99, 1000), PAIR, 100, 1000, 35000, POOL, REFS))
+
+    def test_reversal_and_frozen_time(self):
+        def row(now, btc, value):
+            data = batch(value, now)
+            data["BTCUSDT"] = (btc, now * 1000)
+            return {"market": ticker_sample(data, PAIR, value, now, 35000, POOL, REFS)}
+
+        first, last = row(1000, 100, 100), row(1033, 100, 106)
+        for history in ([first, row(1015, 101, 100), last], [first, row(1000, 100, 106)],
+                        [last, first], [first, row(1061, 100, 106)], [first, {}, last]):
+            self.assertFalse(isolation_check(history, PAIR, REFS, 60, 5)[0])
+        self.assertTrue(isolation_check([first, first, last], PAIR, REFS, 60, 5)[0])
+        self.assertFalse(isolation_check([first, last], "BTC-USDT", REFS, 60, 5)[0])
+        self.assertFalse(isolation_check([first, last], PAIR, {"BTC-USDT"}, 60, 5)[0])
+
+
+class TestBitgetController(unittest.TestCase):
+    def setUp(self):
+        c = self.c = SpotGridBitgetController.__new__(SpotGridBitgetController)
+        c.config = SimpleNamespace(
+            isolated_breaker_enabled=True, connector_name="bitget", paper_trading=False,
+            quote_asset="USDT", close_cooldowns={"stop_loss_sec": 21600}, max_price_age_ms=35000,
+            risk_limits=SimpleNamespace(max_daily_loss_pct=3),
+            market_regime={"btc_symbol": "BTC-USDT", "altcoin_breadth_sample_pairs": list(REFS - {"BTC-USDT"})},
+        )
+        self.now = 1000
+        c.market_data_provider = SimpleNamespace(time=lambda: self.now)
+        c.trend_calculator = Mock()
+        c.connector = Mock()
+        c.logger = Mock()
+        c.monitored_coins = POOL.copy()
+        c.entry_prices, c.price_history_for_volatility, c._pair_blocks = {}, {}, {}
+        c.active_coins, c.current_exposure_per_coin = {}, {}
+        c.circuit_breaker_threshold_pct, c.circuit_breaker_window_seconds = 5.0, 60
+        c.circuit_breaker_active = c.api_error_paused = c._graceful_stop_requested = False
+        c.active_coin, c.active_executor_id = PAIR, "x"
+        c.executors_info = [SimpleNamespace(id="x", is_active=True)]
+        c.risk_manager = SimpleNamespace(daily_loss_pct=0, switch_cooldown_remaining=lambda now: 0)
+        c.time_based_filter = None
+        for method in ("_sync_risk_state", "_reconcile_stale_exposure", "_run_adaptive_buy_shadow",
+                       "_startup_exposure_gate", "_ensure_risk_reference", "_is_executor_actually_active"):
+            setattr(c, method, Mock(return_value=True))
+        c._check_professional_exit_signals = Mock(return_value=[])
+        c._create_stop_action = Mock(return_value=SimpleNamespace(executor_id="x"))
+
+    def feed(self, price, now, rows=None):
+        self.now = now
+        self.c.trend_calculator.get_trend.return_value = SimpleNamespace(current_price=price)
+        self.c.connector.spot_ticker_batch.return_value = batch(price, now) if rows is None else rows
+
+    def prime(self, price=100):
+        self.feed(price, 1000)
+        self.c._monitor_stop_loss_and_volatility()
+
+    def test_drop_stop_then_only_one_coin_blocked(self):
+        c = self.c
+        self.prime(0.1173)
+        self.feed(0.1102, 1033)
+        actions = c.determine_executor_actions()
+        self.assertEqual([a.executor_id for a in actions], ["x"])
+        c._create_stop_action.assert_called_once_with(emergency=True, stop_reason="circuit_breaker")
+        self.assertFalse(c.circuit_breaker_active)
+        self.assertIn("EXIT_PENDING", c._breaker_status())
+        self.assertIsNone(c._create_grid_action("OTHER-USDT"))
+        self.now += 10
+        c.executors_info = []
+        self.assertEqual(c.determine_executor_actions(), [])
+        c._clear_position_tracking_after_confirmed_close("OTHER-USDT", "y")
+        self.assertTrue(c._pair_exit_pending())
+        c._clear_position_tracking_after_confirmed_close(PAIR, "x")
+        self.assertFalse(c._pair_exit_pending())
+        self.assertEqual(c._blocked_pairs(), {PAIR})
+        self.assertIsNone(c._create_grid_action(PAIR))
+        self.assertIn("PAIR MTX-USDT", c._breaker_status())
+        self.now = 1033 + 21599
+        self.assertEqual(c._blocked_pairs(), {PAIR})
+        self.now += 1
+        self.assertEqual(c._breaker_status(), "clear")
+
+    def test_unrelated_pair_can_pass_route_after_closure(self):
+        c = self.c
+        source = Mock(spec=BitgetAPIOrderBookDataSource)
+        source.requires_v3_order_book.return_value = False
+        c.connector.order_book_tracker._data_source = source
+        self.prime()
+        self.feed(106, 1033)
+        c.determine_executor_actions()
+        c.executors_info[0].status = SimpleNamespace(name="SHUTTING_DOWN")
+        self.assertEqual(c.determine_executor_actions(), [])
+        c._create_stop_action.assert_called_once()
+        self.assertFalse(c._entry_market_supported("OTHER-USDT"))
+        c._clear_position_tracking_after_confirmed_close(PAIR, "x")
+        self.assertTrue(c._entry_market_supported("OTHER-USDT"))
+        self.assertFalse(c._entry_market_supported(PAIR))
+        self.now += 21600
+        self.assertTrue(c._entry_market_supported(PAIR))
+
+    def test_global_on_trigger_tick_and_manual_latch(self):
+        c = self.c
+        self.prime()
+        self.feed(106, 1033, {})
+        self.assertEqual(len(c.determine_executor_actions()), 1)
+        self.assertTrue(c.circuit_breaker_active)
+        c.executors_info = []
+        c._clear_position_tracking_after_confirmed_close(PAIR, "x")
+        self.now += 86400
+        self.assertEqual(c.determine_executor_actions(), [])
+        self.assertTrue(c.circuit_breaker_active)
+        self.assertIsNone(c._create_grid_action("OTHER-USDT"))
+
+    def test_rise_at_threshold_and_no_double_stop(self):
+        self.prime()
+        self.feed(105, 1030)
+        stop = SimpleNamespace(executor_id="x")
+        self.c._check_professional_exit_signals.return_value = [stop]
+        self.assertEqual(self.c.determine_executor_actions(), [stop])
+        self.c._create_stop_action.assert_not_called()
+        self.assertEqual(self.c._blocked_pairs(), {PAIR})
+
+    def test_global_preserved(self):
+        for case in ("btc", "other", "missing", "paper", "off", "error", "repeated", "no_cooldown"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.prime()
+                c = self.c
+                rows = batch(94, 1033)
+                if case == "btc":
+                    rows["BTCUSDT"] = ("99", 1033000)
+                elif case == "other":
+                    rows["OTHERUSDT"] = ("105", 1033000)
+                elif case == "missing":
+                    rows.pop("LINKUSDT")
+                elif case == "paper":
+                    c.config.paper_trading = True
+                elif case == "off":
+                    c.config.isolated_breaker_enabled = False
+                elif case == "error":
+                    c.connector.spot_ticker_batch.side_effect = ValueError()
+                elif case == "no_cooldown":
+                    c.config.close_cooldowns = {}
+                else:
+                    c._last_pair_break_at = 1000
+                self.feed(94, 1033, rows)
+                c._monitor_stop_loss_and_volatility()
+                self.now += 86400
+                self.assertTrue(c.circuit_breaker_active)
+                self.assertIn("GLOBAL", c._breaker_status())
+                self.assertEqual(c._blocked_pairs(), set())
+
+    def test_no_trigger_below_threshold_or_outside_window(self):
+        self.prime()
+        self.feed(104.99, 1030)
+        self.c._monitor_stop_loss_and_volatility()
+        self.feed(112, 1090)
+        self.c._monitor_stop_loss_and_volatility()
+        self.assertEqual(self.c._breaker_status(), "clear")
+
+    def test_hourly_report_shows_breaker_without_fake_intents(self):
+        reporter = ConsoleReporter.__new__(ConsoleReporter)
+        reporter.aggregator = Mock()
+        reporter.aggregator.get_summary_stats.return_value = dict(
+            total_intents=0, total_denied=0, denial_rate=0, top_rejection_reasons=[])
+        reporter.aggregator.get_schedule_pauses.return_value = []
+        reporter.aggregator.get_missed_opportunities.return_value = []
+        reporter._log, reporter._report_momentum_guards = Mock(), Mock()
+        reporter.report_summary(hours=1, breaker_status="EXIT_PENDING MTX-USDT")
+        reporter._log.assert_any_call("Current breaker: EXIT_PENDING MTX-USDT")
+        reporter._log.assert_any_call("Total intents evaluated: 0")
+
+
+class TestBatch(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def tearDownClass(cls):
+        asyncio.set_event_loop(asyncio.new_event_loop())
+        super().tearDownClass()
+
+    async def test_unrequested_references_no_extra_request(self):
+        data = [{"symbol": k, "lastPr": p, "ts": t} for k, (p, t) in batch(100, 1000).items()]
+        exchange = SimpleNamespace(
+            _last_traded_prices_lock=asyncio.Lock(), _last_traded_prices_cache={},
+            _last_traded_prices_cache_ttl=3, exchange_symbol_associated_to_pair=AsyncMock(return_value="MTXUSDT"),
+            _request_all_tickers=AsyncMock(return_value={"data": data}),
+        )
+        prices = await BitgetExchange.get_last_traded_prices(exchange, [PAIR])
+        self.assertEqual(prices, {PAIR: 100.0})
+        self.assertEqual(BitgetExchange.spot_ticker_batch(exchange), batch(100, 1000))
+        exchange._request_all_tickers.assert_awaited_once()

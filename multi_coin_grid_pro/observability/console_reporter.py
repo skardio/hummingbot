@@ -110,7 +110,7 @@ class ConsoleReporter:
             if summary.total_intents > 0:  # Only print hours with activity
                 self._print_summary(summary)
 
-    def report_summary(self, hours: int = 24):
+    def report_summary(self, hours: int = 24, breaker_status: Optional[str] = None):
         """
         Report high-level summary for the last N hours.
 
@@ -122,6 +122,8 @@ class ConsoleReporter:
         self._log("\n" + "=" * 70)
         self._log(f"[WHY-NO-TRADE SUMMARY] Last {hours} hours")
         self._log("=" * 70)
+        if breaker_status:
+            self._log(f"Current breaker: {breaker_status}")
         self._log(f"Total intents evaluated: {stats['total_intents']}")
         self._log(f"Denied: {stats['total_denied']} ({stats['denial_rate']:.1f}%)")
         if stats['total_intents'] > 0:

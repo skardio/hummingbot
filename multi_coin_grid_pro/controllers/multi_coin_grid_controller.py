@@ -292,6 +292,10 @@ class MultiCoinGridController(ControllerBase):
 
         # Phase 1.2: Circuit Breaker state
         self.circuit_breaker_active: bool = False
+        self._pair_blocks: Dict[str, float] = {}
+        self._pending_pair_exit: Optional[Tuple[str, str]] = None
+        self._breaker_reason: str = ""
+        self._last_pair_break_at: float = float("-inf")
         self.circuit_breaker_triggered_at: Optional[float] = None
 
         # Graceful stop: block new entries, stop when all executors finish
@@ -3231,7 +3235,7 @@ class MultiCoinGridController(ControllerBase):
                     # Flush buffered events to disk before reading (events may still be in memory)
                     if self.event_logger:
                         self.event_logger.flush()
-                    self._console_reporter.report_summary(hours=1)
+                    self._console_reporter.report_summary(hours=1, breaker_status=self._breaker_status())
                     self._last_report_time = current_time
                 except Exception as e:
                     self.logger().error(f"❌ US-E3: Failed to generate scheduled report: {e}")
@@ -4422,6 +4426,10 @@ class MultiCoinGridController(ControllerBase):
         if exit_actions:
             actions.extend(exit_actions)
 
+        if self._pair_exit_pending():
+            self._request_breaker_exit(actions)
+            return actions
+
         # ===== GRACEFUL STOP: block new entries, stop when all executors finish =====
         if self._graceful_stop_requested:
             active_count = len([e for e in self.executors_info if e.is_active])
@@ -4526,6 +4534,10 @@ class MultiCoinGridController(ControllerBase):
         # Phase 1.1 & 1.2: Monitor stop-loss and volatility for active executor
         if self.active_coin and self.active_executor_id and self._is_executor_actually_active():
             self._monitor_stop_loss_and_volatility()
+            if self._pair_exit_pending() or (self.circuit_breaker_active and self._pair_breaker_enabled()):
+                # Do not fall through to rotation or create a new executor on the trigger tick.
+                self._request_breaker_exit(actions)
+                return actions
 
         # Find best coin
         self.logger().info("🔎 Analyzing coins for best trading opportunity...")
@@ -4651,6 +4663,7 @@ class MultiCoinGridController(ControllerBase):
                 | self.auto_blacklisted_coins
                 | config_blacklist
                 | set(exit_cooldown_map.keys())
+                | self._blocked_pairs()
                 | blacklisted_coins  # Story A2: Add session blacklist
             )
             if excluded_coins:
@@ -5464,7 +5477,7 @@ class MultiCoinGridController(ControllerBase):
                         top_10 = self.trend_calculator._debug_info.get('top_10', [])
                         # Build exclusion set inline (same logic as in determine_executor_actions)
                         config_blacklist = self.config.get_effective_blacklist(self.config.connector_name)
-                        excluded_coins = config_blacklist | self.auto_blacklisted_coins
+                        excluded_coins = config_blacklist | self.auto_blacklisted_coins | self._blocked_pairs()
 
                         for i, (fallback_coin, fallback_trend) in enumerate(
                                 top_10[1:], start=2):  # Skip #1 (already rejected)
@@ -5533,7 +5546,7 @@ class MultiCoinGridController(ControllerBase):
                     if hasattr(self.trend_calculator, '_debug_info'):
                         top_10 = self.trend_calculator._debug_info.get('top_10', [])
                         config_blacklist = self.config.get_effective_blacklist(self.config.connector_name)
-                        excluded_coins = config_blacklist | self.auto_blacklisted_coins
+                        excluded_coins = config_blacklist | self.auto_blacklisted_coins | self._blocked_pairs()
 
                         for i, (fallback_coin, fallback_trend) in enumerate(top_10[1:], start=2):
                             if fallback_coin in excluded_coins:
@@ -6039,6 +6052,8 @@ class MultiCoinGridController(ControllerBase):
                     break
 
                 # Skip if coin is already active (shouldn't happen due to exclusion, but safety check)
+                if candidate_coin in self._blocked_pairs():
+                    continue
                 if candidate_coin in self.active_coins:
                     self.logger().debug(f"   {coin_index}. {candidate_coin}: SKIP (already active)")
                     continue
@@ -6681,6 +6696,10 @@ class MultiCoinGridController(ControllerBase):
             self.active_executor_id = None
             self._active_executor_notional = Decimal("0")
 
+        if executor_id and getattr(self, "_pending_pair_exit", None) == (trading_pair, executor_id):
+            self._pending_pair_exit = None
+            self.logger().info("[PAIR_BREAKER] close confirmed pair=%s reason=%s", trading_pair, reason)
+
     def _fee_aware_non_emergency_exit_allowed(
         self,
         trading_pair: str,
@@ -6752,6 +6771,67 @@ class MultiCoinGridController(ControllerBase):
         else:
             self.logger().warning(f"🛡️ FEE_AWARE_EXIT_BLOCKED controller: {log_payload}")
         return decision.allowed
+
+    def _pair_breaker_enabled(self) -> bool:
+        return False
+
+    def _breaker_sample(self, price: float, now: float) -> Optional[dict]:
+        return None
+
+    def _pair_breaker_duration(self, history: list, now: float) -> Tuple[int, str]:
+        return 0, "global_policy"
+
+    def _pair_exit_pending(self) -> bool:
+        return getattr(self, "_pending_pair_exit", None) is not None
+
+    def _blocked_pairs(self) -> set:
+        if not getattr(self, "_pair_blocks", None):
+            return set()
+        now = self.market_data_provider.time()
+        self._pair_blocks = {pair: end for pair, end in self._pair_blocks.items() if end > now}
+        return set(self._pair_blocks)
+
+    def _breaker_status(self) -> str:
+        parts = []
+        if getattr(self, "circuit_breaker_active", False):
+            parts.append("GLOBAL manual reset required " + getattr(self, "_breaker_reason", ""))
+        if self._pair_exit_pending():
+            parts.append(f"EXIT_PENDING {self._pending_pair_exit[0]}")
+        for pair in sorted(self._blocked_pairs()):
+            remaining = self._pair_blocks[pair] - self.market_data_provider.time()
+            parts.append(f"PAIR {pair} {max(0, remaining):.0f}s left")
+        return " | ".join(parts) or "clear"
+
+    def _request_breaker_exit(self, actions: list) -> None:
+        """Use the existing emergency path. Missing executor info never confirms an exit."""
+        target = (self.active_coin, self.active_executor_id)
+        if self._pair_exit_pending() and self._pending_pair_exit != target:
+            return
+        executor = next((e for e in self.executors_info if e.id == self.active_executor_id), None)
+        if executor is None or not executor.is_active:
+            return
+        if getattr(getattr(executor, "status", None), "name", None) == "SHUTTING_DOWN":
+            return
+        if any(getattr(a, "executor_id", None) == self.active_executor_id for a in actions):
+            return
+        stop = self._create_stop_action(emergency=True, stop_reason="circuit_breaker")
+        if stop:
+            actions.append(stop)
+
+    def _try_pair_break(self, history: list, now: float, move: float) -> bool:
+        try:
+            duration, reason = self._pair_breaker_duration(history, now)
+        except Exception as exc:
+            duration, reason = 0, f"invalid_evidence:{type(exc).__name__}"
+        if not duration or not self.active_executor_id:
+            self._breaker_reason = f"{self.active_coin} range={move:.2f}% {reason}"
+            return False
+        self._pending_pair_exit = (self.active_coin, self.active_executor_id)
+        self._last_pair_break_at = now
+        self._pair_blocks[self.active_coin] = max(now + duration, self._pair_blocks.get(self.active_coin, 0))
+        self.logger().critical("[PAIR_BREAKER] pair=%s range=%.2f%% until=%.3f reason=%s",
+                               self.active_coin, move, self._pair_blocks[self.active_coin], reason)
+        return True
 
     def _monitor_stop_loss_and_volatility(self) -> None:
         """
@@ -6829,10 +6909,15 @@ class MultiCoinGridController(ControllerBase):
                 self.price_history_for_volatility[self.active_coin] = []
 
             # Add current price to history
-            self.price_history_for_volatility[self.active_coin].append({
-                'price': float(current_price),
-                'timestamp': current_time
-            })
+            sample: Dict[str, Any] = {'price': float(current_price), 'timestamp': current_time}
+            try:
+                market = self._breaker_sample(float(current_price), current_time)
+                if market is not None:
+                    sample['market'] = market
+            except Exception as exc:
+                # Evidence is optional. Its absence must never suppress the original breaker.
+                self.logger().warning("[PAIR_BREAKER] evidence unavailable: %s", type(exc).__name__)
+            self.price_history_for_volatility[self.active_coin].append(sample)
 
             # Remove old data points (keep only last 60 seconds)
             cutoff_time = current_time - self.circuit_breaker_window_seconds
@@ -6855,8 +6940,11 @@ class MultiCoinGridController(ControllerBase):
                     # Check if volatility exceeds threshold
                     if volatility_pct >= self.circuit_breaker_threshold_pct:
                         if not self.circuit_breaker_active:
+                            if self._try_pair_break(price_history, current_time, volatility_pct):
+                                return
                             self.circuit_breaker_active = True
                             self.circuit_breaker_triggered_at = current_time
+                            self.logger().critical("[GLOBAL_BREAKER] %s", self._breaker_reason)
                             self.logger().critical(
                                 f"🛑 CIRCUIT BREAKER TRIGGERED!\n"
                                 f"   Coin: {self.active_coin}\n"
@@ -13135,6 +13223,9 @@ class MultiCoinGridController(ControllerBase):
                 self.logger().warning("   Restart the bot to apply paper trading mode.")
 
         # Circuit Breaker Status
+        breaker_status = self._breaker_status()
+        if breaker_status != "clear":
+            status.append(f"║ Breaker: {breaker_status} ║")
         if self.circuit_breaker_active:
             status.append("║ 🛑 CIRCUIT BREAKER: ACTIVE - Trading PAUSED                ║")
             if self.circuit_breaker_triggered_at:
@@ -14265,7 +14356,7 @@ class MultiCoinGridController(ControllerBase):
             self.logger().info("\n" + "=" * 80)
             self.logger().info(f"📊 WHY NO TRADE REPORT (Last {hours}h)")
             self.logger().info("=" * 80)
-            self._console_reporter.report_summary(hours=hours)
+            self._console_reporter.report_summary(hours=hours, breaker_status=self._breaker_status())
         except Exception as e:
             self.logger().error(f"❌ Failed to generate report: {e}")
 
