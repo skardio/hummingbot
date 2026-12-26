@@ -23,7 +23,12 @@ from hummingbot.strategy_v2.controllers.controller_base import ControllerBase
 from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig, TripleBarrierConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import TrailingStop
 from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, ExecutorAction, StopExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import (
+    CoalescedExecutorActions,
+    CreateExecutorAction,
+    ExecutorAction,
+    StopExecutorAction,
+)
 from hummingbot.strategy_v2.models.executors import EarlyStopReason
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 from multi_coin_grid_pro.alerts.telegram_alerter import TelegramAlerter
@@ -4412,7 +4417,7 @@ class MultiCoinGridController(ControllerBase):
         Returns:
             List of executor actions (create/stop)
         """
-        actions = []
+        actions = CoalescedExecutorActions()
         self._entry_gate_tick = getattr(self, "_entry_gate_tick", 0) + 1
         self._sync_risk_state()
         self._reconcile_stale_exposure()

@@ -119,6 +119,39 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.orchestrator.execute_actions(actions)
         self.assertEqual(len(self.orchestrator.active_executors["test"]), 1)
 
+    def test_execute_actions_coalesces_duplicate_stops_by_priority(self):
+        self.orchestrator.execute_action = MagicMock()
+        actions = [
+            StopExecutorAction(
+                controller_id="test",
+                executor_id="x",
+                early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+            ),
+            StopExecutorAction(
+                controller_id="test",
+                executor_id="y",
+                early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+            ),
+            StopExecutorAction(
+                controller_id="test",
+                executor_id="x",
+                early_stop_reason=EarlyStopReason.EMERGENCY_EXIT,
+            ),
+        ]
+
+        self.orchestrator.execute_actions(actions)
+
+        executed = [call.args[0] for call in self.orchestrator.execute_action.call_args_list]
+        self.assertEqual(len(executed), 2)
+        self.assertEqual(
+            next(a for a in executed if a.executor_id == "x").early_stop_reason,
+            EarlyStopReason.EMERGENCY_EXIT,
+        )
+        self.assertEqual(
+            {a.executor_id for a in executed},
+            {"x", "y"},
+        )
+
     @patch.object(MarketsRecorder, "get_instance")
     def test_execute_actions_store_executor_inactive(self, markets_recorder_mock):
         markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)

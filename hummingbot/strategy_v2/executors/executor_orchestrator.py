@@ -22,6 +22,7 @@ from hummingbot.strategy_v2.executors.position_executor.position_executor import
 from hummingbot.strategy_v2.executors.twap_executor.twap_executor import TWAPExecutor
 from hummingbot.strategy_v2.executors.xemm_executor.xemm_executor import XEMMExecutor
 from hummingbot.strategy_v2.models.executor_actions import (
+    CoalescedExecutorActions,
     CreateExecutorAction,
     ExecutorAction,
     StopExecutorAction,
@@ -473,7 +474,7 @@ class ExecutorOrchestrator:
         """
         Execute a list of actions.
         """
-        for action in actions:
+        for action in CoalescedExecutorActions(actions):
             self.execute_action(action)
 
     def create_executor(self, action: CreateExecutorAction):

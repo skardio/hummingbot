@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from hummingbot.connector.exchange.bitget.bitget_exchange import BitgetExchange
+from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
+from hummingbot.strategy_v2.models.executors import EarlyStopReason
 from multi_coin_grid_pro.observability.console_reporter import ConsoleReporter
 from multi_coin_grid_pro.spot_bitget.controller import BitgetAPIOrderBookDataSource, SpotGridBitgetController
 from multi_coin_grid_pro.spot_bitget.volatility import isolation_check, ticker_sample
@@ -53,6 +55,7 @@ class TestBitgetController(unittest.TestCase):
             quote_asset="USDT", close_cooldowns={"stop_loss_sec": 21600}, max_price_age_ms=35000,
             risk_limits=SimpleNamespace(max_daily_loss_pct=3),
             use_multi_timeframe=True, emergency_exit_cooldown_sec=1800,
+            trend_min_change_pct=0.0015,
             market_regime={"btc_symbol": "BTC-USDT", "altcoin_breadth_sample_pairs": list(REFS - {"BTC-USDT"})},
         )
         c.config.get_effective_blacklist = Mock(return_value=set())
@@ -262,6 +265,82 @@ class TestBitgetController(unittest.TestCase):
         c._create_stop_action.assert_not_called()
         c.risk_manager.note_exit.assert_not_called()
         c._add_to_blacklist.assert_not_called()
+
+    def _prepare_stop_combination(self, source: str, empty_pool: bool):
+        c = self.c
+        profit_stop = StopExecutorAction(
+            controller_id="test",
+            executor_id="x",
+            early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+        )
+        emergency_stop = StopExecutorAction(
+            controller_id="test",
+            executor_id="x",
+            early_stop_reason=EarlyStopReason.EMERGENCY_EXIT,
+        )
+        c._check_professional_exit_signals = Mock(return_value=[profit_stop])
+        c._create_stop_action = Mock(return_value=emergency_stop)
+        c._monitor_stop_loss_and_volatility = Mock()
+        c.should_exit_position = Mock(return_value=None)
+        c.market_regime_filter = None
+        c._last_detected_regime = "BULL"
+        c.trend_calculator.trends = {}
+        c.auto_blacklisted_coins = set()
+        c.session_blacklist = {}
+        c.monitored_coins = [] if empty_pool else POOL.copy()
+
+        if source == "blacklist":
+            c.config.get_effective_blacklist.return_value = {PAIR}
+        elif source == "circuit_breaker":
+            c.circuit_breaker_active = True
+        elif source == "api_error_pause":
+            c.api_error_paused = True
+            c.api_error_paused_at = self.now
+            c.consecutive_api_errors = 10
+        else:
+            raise AssertionError(source)
+        return c
+
+    def test_exit_sources_coalesce_to_one_highest_priority_stop(self):
+        for empty_pool in (False, True):
+            for source in ("blacklist", "circuit_breaker", "api_error_pause"):
+                with self.subTest(source=source, empty_pool=empty_pool):
+                    self.setUp()
+                    c = self._prepare_stop_combination(source, empty_pool)
+
+                    actions = c.determine_executor_actions()
+                    stops = [a for a in actions if isinstance(a, StopExecutorAction)]
+
+                    self.assertEqual(len(stops), 1)
+                    self.assertEqual(stops[0].executor_id, "x")
+                    self.assertEqual(
+                        stops[0].early_stop_reason,
+                        EarlyStopReason.EMERGENCY_EXIT,
+                    )
+
+    def test_stop_coalescing_keeps_different_executors_independent(self):
+        c = self._prepare_stop_combination("circuit_breaker", False)
+        other_stop = StopExecutorAction(
+            controller_id="test",
+            executor_id="y",
+            early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+        )
+        profit_stop = StopExecutorAction(
+            controller_id="test",
+            executor_id="x",
+            early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+        )
+        c._check_professional_exit_signals.return_value = [profit_stop, other_stop]
+
+        actions = c.determine_executor_actions()
+        stops = [a for a in actions if isinstance(a, StopExecutorAction)]
+
+        self.assertEqual({a.executor_id for a in stops}, {"x", "y"})
+        self.assertEqual(len(stops), 2)
+        self.assertEqual(
+            next(a for a in stops if a.executor_id == "x").early_stop_reason,
+            EarlyStopReason.EMERGENCY_EXIT,
+        )
 
     def test_other_connectors_keep_original_empty_pool_early_return(self):
         c = self.c
