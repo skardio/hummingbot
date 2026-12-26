@@ -164,6 +164,21 @@ class TestFix003BucketCleanupDelivery(unittest.TestCase):
         self.assertEqual(self.controller.budget_allocator.release.call_count, 2)
         self.assertEqual(self.controller.bucket_tracker.clear_coin.call_count, 2)
 
+    def test_late_old_close_records_pnl_without_releasing_new_allocation(self):
+        old = _make_executor("old", Decimal("1.0"), trading_pair="XRP-USD")
+        self.controller.active_coins["XRP-USD"] = "new"
+        self.controller.active_coin = "XRP-USD"
+        self.controller.active_executor_id = "new"
+        self.controller.executors_info = [old]
+
+        self.controller._sync_risk_state()
+
+        call = self.controller.risk_manager.register_close_trade.call_args
+        assert call.kwargs["release_open_allocation"] is False
+        self.controller.budget_allocator.release.assert_not_called()
+        self.controller.bucket_tracker.clear_coin.assert_not_called()
+        self.assertEqual(self.controller.active_coins["XRP-USD"], "new")
+
     def test_explicit_handover_also_drives_cleanup(self):
         """enqueue_realised_executor() (the FIX-002 hand-over path) must also
         drive bucket/budget cleanup, not only the executors_info fallback."""

@@ -9,6 +9,7 @@ import pytest
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from multi_coin_grid_pro.controllers.multi_coin_grid_config import MultiCoinGridConfig
 from multi_coin_grid_pro.controllers.multi_coin_grid_controller import MultiCoinGridController
+from multi_coin_grid_pro.core.risk_buckets import MarketMetrics
 from multi_coin_grid_pro.risk.professional_risk_manager import PortfolioRisk
 from multi_coin_grid_pro.utils.trend_calculator import TrendCalculator
 
@@ -600,6 +601,37 @@ class TestStaleExposureReconciliation:
         self._tick(ctrl, 1300.0)  # idempotent
         assert ctrl.total_exposure == D("0")
 
+    def test_absent_executor_with_open_buy_order_keeps_everything(self):
+        ctrl = make_controller()
+        self._track(ctrl, amount="42.5")
+        ctrl.budget_allocator.reserve(
+            "e1", "AAA-USD", D("42.5"), grid_levels=4, timestamp=1.0
+        )
+        ctrl.bucket_tracker.set_pending(
+            "AAA-USD",
+            42.5,
+            MarketMetrics(volume_24h_usd=1_000_000, spread_pct=0.1),
+        )
+        ctrl.connector = FakeConnector(
+            balances={"USD": 900, "AAA": 0},
+            in_flight={
+                "open-buy": SimpleNamespace(
+                    trading_pair="AAA-USD",
+                    client_order_id="open-buy",
+                    is_open=True,
+                )
+            },
+        )
+
+        self._tick(ctrl, 1000.0)
+        self._tick(ctrl, 1121.0)
+
+        assert ctrl.total_exposure == D("42.5")
+        assert ctrl.active_coins["AAA-USD"] == "e1"
+        assert ctrl.bucket_tracker.get_coin_total("AAA-USD") == pytest.approx(42.5)
+        assert ctrl.budget_allocator.total_reserved == D("42.5")
+        assert ctrl.risk_manager.total_open_notional == D("42.5")
+
     def test_reappearing_executor_resets_the_timer(self):
         ctrl = make_controller()
         self._track(ctrl)
@@ -618,6 +650,27 @@ class TestStaleExposureReconciliation:
         self._track(ctrl)
         self._tick(ctrl, 1000.0)
         self._tick(ctrl, 1200.0)
+        assert ctrl.total_exposure == D("100") and "AAA-USD" in ctrl.active_coins
+
+    def test_unverifiable_order_ownership_keeps_exposure(self):
+        ctrl = make_controller()
+        self._track(ctrl)
+        ctrl.connector = FakeConnector(balances={"USD": 900, "AAA": 0})
+        del ctrl.connector.in_flight_orders
+        self._tick(ctrl, 1000.0)
+        self._tick(ctrl, 1121.0)
+        assert ctrl.total_exposure == D("100") and "AAA-USD" in ctrl.active_coins
+
+    def test_stale_balance_poll_keeps_exposure(self):
+        ctrl = make_controller()
+        self._track(ctrl)
+        ctrl.connector = FakeConnector(balances={"USD": 900, "AAA": 0})
+        ctrl.connector.ready = True
+        ctrl.connector._last_poll_timestamp = 1000.0
+        ctrl.connector.current_timestamp = 1400.0
+        ctrl.config.balance_max_age_seconds = 120
+        self._tick(ctrl, 1000.0)
+        self._tick(ctrl, 1121.0)
         assert ctrl.total_exposure == D("100") and "AAA-USD" in ctrl.active_coins
 
     def test_unverifiable_inventory_keeps_exposure(self):

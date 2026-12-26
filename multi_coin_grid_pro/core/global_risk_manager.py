@@ -253,6 +253,26 @@ class GlobalRiskManager:
         self._open_allocations[symbol] = allocation
         self._total_open_notional += notional
 
+    def restore_open_allocation(
+        self,
+        *,
+        symbol: str,
+        notional: Decimal,
+        opened_at: float,
+    ) -> None:
+        """Restore persisted exposure without touching daily risk or switch/cooldown state."""
+        if notional <= DecimalZero:
+            return
+        existing = self._open_allocations.get(symbol)
+        if existing:
+            self._total_open_notional -= existing.notional_quote
+        self._open_allocations[symbol] = AllocationRecord(
+            symbol=symbol,
+            notional_quote=notional,
+            opened_at=opened_at,
+        )
+        self._total_open_notional += notional
+
     def release_allocation(self, symbol: str) -> None:
         """Drop the open allocation without touching P&L, streaks or cooldowns."""
         allocation = self._open_allocations.pop(symbol, None)
@@ -266,6 +286,7 @@ class GlobalRiskManager:
         realised_pnl_quote: Decimal,
         now: float,
         exit_type: ExitType = ExitType.UNKNOWN,
+        release_open_allocation: bool = True,
     ) -> None:
         """
         Update realised PnL statistics and remove exposure for the symbol.
@@ -286,11 +307,12 @@ class GlobalRiskManager:
             self._daily_coin_pnl.get(symbol, 0.0) + float(realised_pnl_quote)
         )
 
-        allocation = self._open_allocations.pop(symbol, None)
-        if allocation is not None:
-            self._total_open_notional = max(
-                DecimalZero, self._total_open_notional - allocation.notional_quote
-            )
+        if release_open_allocation:
+            allocation = self._open_allocations.pop(symbol, None)
+            if allocation is not None:
+                self._total_open_notional = max(
+                    DecimalZero, self._total_open_notional - allocation.notional_quote
+                )
 
         self._daily_realised_pnl_quote += realised_pnl_quote
         if realised_pnl_quote < DecimalZero:

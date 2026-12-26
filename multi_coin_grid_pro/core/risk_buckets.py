@@ -121,8 +121,17 @@ class MarketMetrics:
     spread_pct: float
 
     def __post_init__(self) -> None:
+        try:
+            self.volume_24h_usd = float(self.volume_24h_usd)
+            self.spread_pct = float(self.spread_pct)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("market metrics must be numeric and finite") from exc
+        if not math.isfinite(self.volume_24h_usd):
+            raise ValueError(f"volume_24h_usd must be finite, got {self.volume_24h_usd}")
         if self.volume_24h_usd < 0:
             raise ValueError(f"volume_24h_usd must be >= 0, got {self.volume_24h_usd}")
+        if not math.isfinite(self.spread_pct):
+            raise ValueError(f"spread_pct must be finite, got {self.spread_pct}")
         if self.spread_pct < 0:
             raise ValueError(f"spread_pct must be >= 0, got {self.spread_pct}")
 

@@ -2313,10 +2313,10 @@ class MultiCoinGridController(ControllerBase):
             planned = Decimal(str(notional))
             if existing != planned:
                 self._update_exposure_tracking(trading_pair, planned - existing)
-            self.risk_manager.register_open_trade(
+            self.risk_manager.restore_open_allocation(
                 symbol=trading_pair,
                 notional=planned,
-                now=float(getattr(cfg, "timestamp", self.market_data_provider.time())),
+                opened_at=float(getattr(cfg, "timestamp", self.market_data_provider.time())),
             )
             try:
                 self.bucket_tracker.set_pending(
@@ -6055,7 +6055,7 @@ class MultiCoinGridController(ControllerBase):
                 )
 
                 # Store dynamic grid count for _create_grid_action
-                self._dynamic_num_grids = dynamic_num_grids
+                self._dynamic_num_grids = allocation.num_grids
 
                 adjusted_size = self._calculate_entry_notional(
                     best_coin, allocation, raw_available_balance
@@ -6206,6 +6206,7 @@ class MultiCoinGridController(ControllerBase):
                         )
                         continue
 
+                    self._dynamic_num_grids = allocation.num_grids
                     adjusted_size = self._calculate_entry_notional(
                         candidate_coin, allocation, raw_available_balance
                     )
@@ -6656,6 +6657,21 @@ class MultiCoinGridController(ControllerBase):
         """Clear entry/exposure only after the executor is confirmed closed."""
         if not trading_pair:
             return
+        tracked_executor_id = self.active_coins.get(trading_pair)
+        if (
+            tracked_executor_id is None
+            and self.active_coin == trading_pair
+            and self.active_executor_id
+        ):
+            tracked_executor_id = self.active_executor_id
+        if not executor_id or tracked_executor_id != executor_id:
+            self.logger().debug(
+                "[CLOSE_OWNERSHIP] pair=%s ignored executor_id=%s current=%s",
+                trading_pair,
+                executor_id,
+                tracked_executor_id,
+            )
+            return
 
         if trading_pair in self.entry_prices:
             entry_price = self.entry_prices[trading_pair]
@@ -6679,16 +6695,13 @@ class MultiCoinGridController(ControllerBase):
                 f"(was €{exposure:.2f}, reason={reason})"
             )
 
-        if trading_pair in self.active_coins:
-            tracked_executor_id = self.active_coins[trading_pair]
-            if executor_id is None or tracked_executor_id == executor_id:
-                if hasattr(self, 'budget_allocator'):
-                    self.budget_allocator.release(tracked_executor_id)
-                del self.active_coins[trading_pair]
-                self.logger().info(
-                    f"📊 Removed {trading_pair} from active_coins after confirmed close: "
-                    f"{list(self.active_coins.keys())}"
-                )
+        if hasattr(self, 'budget_allocator'):
+            self.budget_allocator.release(tracked_executor_id)
+        self.active_coins.pop(trading_pair, None)
+        self.logger().info(
+            f"📊 Removed {trading_pair} from active_coins after confirmed close: "
+            f"{list(self.active_coins.keys())}"
+        )
 
         try:
             bucket_tracker = getattr(self, "bucket_tracker", None)
@@ -7277,6 +7290,7 @@ class MultiCoinGridController(ControllerBase):
         # "still occupied" is the safe direction - a missed trading
         # opportunity, not an over-exposure.
         realised_candidates = self._collect_realised_candidates()
+        release_current_allocation: Dict[str, bool] = {}
 
         # 🔧 CLEANUP: Remove terminated/failed executors from active_coins
         # This prevents "ghost actives" where bot thinks coin is active but it's not
@@ -7284,6 +7298,16 @@ class MultiCoinGridController(ControllerBase):
             status_name = getattr(getattr(executor, "status", None), "name", str(getattr(executor, "status", "")))
             if position_tracking_cleanup_allowed(status_name, executor.is_active):
                 trading_pair = getattr(getattr(executor, "config", None), "trading_pair", None)
+                current_owner = self.active_coins.get(trading_pair)
+                if (
+                    current_owner is None
+                    and self.active_coin == trading_pair
+                    and self.active_executor_id
+                ):
+                    current_owner = self.active_executor_id
+                release_current_allocation[executor.id] = (
+                    current_owner is None or current_owner == executor.id
+                )
                 self._clear_position_tracking_after_confirmed_close(
                     trading_pair=trading_pair,
                     executor_id=executor.id,
@@ -7723,6 +7747,9 @@ class MultiCoinGridController(ControllerBase):
                             realised_pnl_quote=realised_pnl,
                             now=now,
                             exit_type=exit_type,
+                            release_open_allocation=release_current_allocation.get(
+                                executor.id, True
+                            ),
                         )
                     except Exception as risk_error:
                         self.logger().warning(
@@ -8361,10 +8388,61 @@ class MultiCoinGridController(ControllerBase):
                         f"{'unverifiable' if inventory is None else f'~{inventory:.2f}'} - resolve manually"
                     )
                 continue
+            open_orders = self._open_orders_for_pair(symbol)
+            if open_orders is None:
+                if should_log(f"exposure_reconcile_orders_hold_{symbol}", interval_sec=600):
+                    self.logger().warning(
+                        "⚠️  Exposure of %s kept: connector order ownership is unverifiable",
+                        symbol,
+                    )
+                continue
+            if open_orders:
+                if should_log(f"exposure_reconcile_open_orders_{symbol}", interval_sec=600):
+                    self.logger().warning(
+                        "⚠️  Exposure of %s kept: %s open order(s) still tracked",
+                        symbol,
+                        len(open_orders),
+                    )
+                continue
             self.logger().warning(f"🧹 Exposure reconcile: {symbol} executor absent ≥{grace:.0f}s, no inventory - releasing")
             self._clear_position_tracking_after_confirmed_close(symbol, executor_id, reason="reconciled_executor_absent")
             self.risk_manager.release_allocation(symbol)
             self._exposure_absent_since.pop(symbol, None)
+
+    def _open_orders_for_pair(self, symbol: str) -> Optional[List]:
+        """Return open connector orders for one pair; None means state is not provable."""
+        connector = getattr(self, "connector", None) or self.connectors.get(self.config.connector_name)
+        if connector is None:
+            return None
+        fresh, _reason = self._balance_data_fresh()
+        if not fresh:
+            return None
+
+        found_authoritative_map = False
+        orders = []
+        for attr in ("in_flight_orders", "_in_flight_orders"):
+            mapping = getattr(connector, attr, None)
+            if mapping is None:
+                continue
+            if not hasattr(mapping, "items"):
+                return None
+            found_authoritative_map = True
+            orders.extend(mapping.values())
+        if not found_authoritative_map:
+            return None
+
+        relevant = []
+        for order in orders:
+            if getattr(order, "trading_pair", None) != symbol:
+                continue
+            is_open = getattr(order, "is_open", None)
+            if is_open is None:
+                return None
+            if callable(is_open):
+                is_open = is_open()
+            if is_open:
+                relevant.append(order)
+        return relevant
 
     def _balance_data_fresh(self) -> Tuple[bool, str]:
         """
@@ -8487,10 +8565,7 @@ class MultiCoinGridController(ControllerBase):
                 self.config.max_total_exposure_pct) - (self.total_exposure - coin_exposure),
         }
         try:
-            from multi_coin_grid_pro.core.risk_buckets import MarketMetrics
-            vol = getattr(self, 'pair_volumes', {}).get(symbol)
-            spr = getattr(self, 'pair_spreads', {}).get(symbol)
-            metrics = MarketMetrics(float(vol), float(spr) * 100.0) if vol is not None and spr is not None else None
+            metrics = self._entry_market_metrics(symbol)
             limits["risk_bucket"] = Decimal(str(self.bucket_tracker.remaining_capacity(symbol, metrics)))
         except Exception as e:
             self.logger().warning(f"Bucket headroom unavailable for {symbol} ({e}) - entry blocked")
@@ -8570,9 +8645,31 @@ class MultiCoinGridController(ControllerBase):
             self.logger().error("[RESERVATION] %s grid has no executor id", symbol)
             return False
 
-        notional = Decimal(str(executor_config.total_amount_quote))
-        if notional <= 0:
+        try:
+            notional = Decimal(str(executor_config.total_amount_quote))
+            custom_info = getattr(executor_config, "custom_info", None)
+            if not isinstance(custom_info, dict):
+                raise ValueError("missing custom_info")
+            entry_price = Decimal(str(custom_info["controller_entry_price"]))
+        except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+            self.logger().error(
+                "[RESERVATION] %s invalid action metadata: %s", symbol, exc
+            )
+            return False
+        if (
+            not notional.is_finite()
+            or notional <= 0
+            or not entry_price.is_finite()
+            or entry_price <= 0
+        ):
             self.logger().error("[RESERVATION] %s has non-positive notional %s", symbol, notional)
+            return False
+        if symbol in self.active_coins:
+            self.logger().error(
+                "[RESERVATION] %s already owned by executor %s",
+                symbol,
+                self.active_coins[symbol],
+            )
             return False
 
         reserved = self.budget_allocator.reserve(
@@ -8591,7 +8688,7 @@ class MultiCoinGridController(ControllerBase):
 
         exposure_added = False
         active_added = False
-        risk_registered = False
+        risk_attempted = False
         try:
             self.bucket_tracker.set_pending(
                 symbol, float(notional), metrics=self._entry_market_metrics(symbol)
@@ -8600,15 +8697,15 @@ class MultiCoinGridController(ControllerBase):
             exposure_added = True
             self.active_coins[symbol] = executor_id
             active_added = True
+            risk_attempted = True
             self.risk_manager.register_open_trade(
                 symbol=symbol,
                 notional=notional,
                 now=now_ts,
             )
-            risk_registered = True
         except Exception as exc:
             self.logger().error("[RESERVATION] %s registration failed: %s", symbol, exc)
-            if risk_registered:
+            if risk_attempted:
                 self.risk_manager.release_allocation(symbol)
             if active_added:
                 self.active_coins.pop(symbol, None)
@@ -8618,7 +8715,6 @@ class MultiCoinGridController(ControllerBase):
             self.budget_allocator.release(executor_id)
             return False
 
-        entry_price = Decimal(str(executor_config.custom_info["controller_entry_price"]))
         if primary:
             self.active_executor_id = executor_id
             self._active_executor_notional = notional

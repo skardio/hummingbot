@@ -236,6 +236,14 @@ class TestMarketMetrics:
         m = MarketMetrics(volume_24h_usd=1_000_000, spread_pct=0.0)
         assert m.spread_pct == 0.0
 
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    @pytest.mark.parametrize("field", ["volume_24h_usd", "spread_pct"])
+    def test_non_finite_metrics_raise(self, value, field):
+        values = {"volume_24h_usd": 1_000_000.0, "spread_pct": 0.1}
+        values[field] = value
+        with pytest.raises(ValueError, match=field):
+            MarketMetrics(**values)
+
 
 # ── Exposure tracker ──────────────────────────────────────────────────────────
 
