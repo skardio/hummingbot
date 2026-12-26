@@ -52,8 +52,10 @@ class TestBitgetController(unittest.TestCase):
             isolated_breaker_enabled=True, connector_name="bitget", paper_trading=False,
             quote_asset="USDT", close_cooldowns={"stop_loss_sec": 21600}, max_price_age_ms=35000,
             risk_limits=SimpleNamespace(max_daily_loss_pct=3),
+            use_multi_timeframe=True, emergency_exit_cooldown_sec=1800,
             market_regime={"btc_symbol": "BTC-USDT", "altcoin_breadth_sample_pairs": list(REFS - {"BTC-USDT"})},
         )
+        c.config.get_effective_blacklist = Mock(return_value=set())
         self.now = 1000
         c.market_data_provider = SimpleNamespace(time=lambda: self.now)
         c.trend_calculator = Mock()
@@ -66,8 +68,16 @@ class TestBitgetController(unittest.TestCase):
         c.circuit_breaker_active = c.api_error_paused = c._graceful_stop_requested = False
         c.active_coin, c.active_executor_id = PAIR, "x"
         c.executors_info = [SimpleNamespace(id="x", is_active=True)]
-        c.risk_manager = SimpleNamespace(daily_loss_pct=0, switch_cooldown_remaining=lambda now: 0)
+        c.risk_manager = SimpleNamespace(
+            daily_loss_pct=0,
+            switch_cooldown_remaining=lambda now: 0,
+            note_exit=Mock(),
+        )
         c.time_based_filter = None
+        c.last_insufficient_balance_time = {}
+        c.insufficient_balance_cooldown_seconds = 1800
+        c.should_exit_position = Mock(return_value=None)
+        c._add_to_blacklist = Mock()
         for method in ("_sync_risk_state", "_reconcile_stale_exposure", "_run_adaptive_buy_shadow",
                        "_startup_exposure_gate", "_ensure_risk_reference", "_is_executor_actually_active"):
             setattr(c, method, Mock(return_value=True))
@@ -222,13 +232,45 @@ class TestBitgetController(unittest.TestCase):
         self.assertFalse(c._new_entry_pool_available())
         self.assertIsNone(c._create_grid_action(PAIR))
 
-    def test_other_connectors_keep_existing_pool_behavior(self):
+    def test_empty_pool_reaches_legacy_emergency_exit_without_duplicate_stop(self):
+        c = self.c
+        emergency_stop = SimpleNamespace(executor_id="x")
+        c.monitored_coins = []
+        c.trend_calculator.trends = {PAIR: Mock()}
+        c._check_professional_exit_signals = Mock(return_value=[])
+        c.should_exit_position = Mock(return_value="emergency_exit")
+        c._create_stop_action = Mock(return_value=emergency_stop)
+
+        actions = c.determine_executor_actions()
+
+        self.assertEqual(actions, [emergency_stop])
+        c.should_exit_position.assert_called_once_with(PAIR)
+        c._create_stop_action.assert_called_once_with(
+            emergency=True, stop_reason="emergency_exit"
+        )
+        c._add_to_blacklist.assert_called_once()
+        c.risk_manager.note_exit.assert_called_once()
+
+        c._check_professional_exit_signals.return_value = [emergency_stop]
+        c._create_stop_action.reset_mock()
+        c.risk_manager.note_exit.reset_mock()
+        c._add_to_blacklist.reset_mock()
+
+        actions = c.determine_executor_actions()
+
+        self.assertEqual(actions, [emergency_stop])
+        c._create_stop_action.assert_not_called()
+        c.risk_manager.note_exit.assert_not_called()
+        c._add_to_blacklist.assert_not_called()
+
+    def test_other_connectors_keep_original_empty_pool_early_return(self):
         c = self.c
         c.config.connector_name = "kraken"
         c.monitored_coins = []
+        c.should_exit_position = Mock(return_value="emergency_exit")
 
-        self.assertTrue(c._new_entry_pool_available())
-        self.assertTrue(c._entry_pool_allows(PAIR))
+        self.assertEqual(c.determine_executor_actions(), [])
+        c.should_exit_position.assert_not_called()
 
     def test_no_trigger_below_threshold_or_outside_window(self):
         self.prime()

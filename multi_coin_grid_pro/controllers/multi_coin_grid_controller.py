@@ -4485,9 +4485,16 @@ class MultiCoinGridController(ControllerBase):
             )
         self._risk_block_new_entries = risk_block_new_entries
 
-        # Check if the trend calculator exists. An empty Bitget Spot monitor pool
-        # blocks new entries below, but must not suppress active-position exits.
-        if not self.trend_calculator:
+        # Preserve the original fail-closed empty-pool behavior for every connector.
+        # Bitget Spot alone defers this entry-only return until active-position exits
+        # and blacklist emergency checks have completed.
+        if (
+            not self.trend_calculator
+            or (
+                not self.monitored_coins
+                and not self._bitget_spot_entry_pool_guard_enabled()
+            )
+        ):
             self.logger().debug("⚠️  No trend data available yet")
             return actions
 
@@ -4540,7 +4547,62 @@ class MultiCoinGridController(ControllerBase):
                 self._request_breaker_exit(actions)
                 return actions
 
-        if not self._new_entry_pool_available():
+        if self._bitget_spot_entry_pool_guard_enabled() and not self.monitored_coins:
+            config_blacklist = self.config.get_effective_blacklist(self.config.connector_name)
+            if self.active_coin and self.active_coin in config_blacklist:
+                if self.active_executor_id and self._is_executor_actually_active():
+                    try:
+                        stop_action = self._create_stop_action(
+                            emergency=True,
+                            stop_reason="blacklist_violation",
+                        )
+                        if stop_action:
+                            actions.append(stop_action)
+                    except Exception as e:
+                        self.logger().error(
+                            f"❌ Error creating stop action for blacklisted coin: {e}"
+                        )
+
+            use_multi_timeframe = getattr(self.config, 'use_multi_timeframe', True)
+            if self.active_coin and self.active_executor_id and use_multi_timeframe:
+                exit_reason = self.should_exit_position(self.active_coin)
+                if exit_reason and self._is_executor_actually_active() and not any(
+                    getattr(action, "executor_id", None) == self.active_executor_id
+                    for action in actions
+                ):
+                    self.logger().critical(
+                        f"🚨 PRO EXIT SYSTEM: {self.active_coin} exit triggered - reason: {exit_reason}"
+                    )
+                    try:
+                        emergency_reasons = {"emergency_exit", "hard_stop_exit", "stop_loss"}
+                        stop_action = self._create_stop_action(
+                            emergency=exit_reason in emergency_reasons,
+                            stop_reason=exit_reason,
+                        )
+                        if stop_action:
+                            actions.append(stop_action)
+                            from multi_coin_grid_pro.core.exit_types import ExitType
+                            self.risk_manager.note_exit(
+                                self.active_coin, now_ts,
+                                exit_type=ExitType.STOP_LOSS,
+                            )
+                            if exit_reason in emergency_reasons:
+                                cooldown_sec = getattr(
+                                    self.config, 'emergency_exit_cooldown_sec', 1800
+                                )
+                                self._add_to_blacklist(
+                                    self.active_coin,
+                                    f"T1-K3:{exit_reason}",
+                                    now_ts,
+                                )
+                                self.logger().critical(
+                                    f"🚫 T1-K3: {self.active_coin} blacklisted "
+                                    f"for {cooldown_sec // 60}m after {exit_reason}"
+                                )
+                    except Exception as e:
+                        self.logger().error(f"❌ Error creating stop action for exit: {e}")
+
+            self._new_entry_pool_available()
             return actions
 
         # Find best coin
@@ -5196,35 +5258,32 @@ class MultiCoinGridController(ControllerBase):
         if self.active_coin and self.active_executor_id and use_multi_timeframe:
             exit_reason = self.should_exit_position(self.active_coin)
             if exit_reason:
-                # Exit conditions met - force stop
                 self.logger().critical(
                     f"🚨 PRO EXIT SYSTEM: {self.active_coin} exit triggered - reason: {exit_reason}"
                 )
-                if self._is_executor_actually_active():
+                if self._is_executor_actually_active() and not any(
+                    getattr(action, "executor_id", None) == self.active_executor_id
+                    for action in actions
+                ):
                     try:
-                        _emergency_reasons = {
-                            "emergency_exit", "hard_stop_exit", "stop_loss",
-                        }
+                        emergency_reasons = {"emergency_exit", "hard_stop_exit", "stop_loss"}
                         stop_action = self._create_stop_action(
-                            emergency=exit_reason in _emergency_reasons,
+                            emergency=exit_reason in emergency_reasons,
                             stop_reason=exit_reason,
                         )
                         if stop_action:
                             actions.append(stop_action)
                             if self.active_coin:
-                                from multi_coin_grid_pro.core.exit_types import ExitType as _ExitType
+                                from multi_coin_grid_pro.core.exit_types import ExitType
                                 self.risk_manager.note_exit(
                                     self.active_coin, now_ts,
-                                    exit_type=_ExitType.STOP_LOSS,
+                                    exit_type=ExitType.STOP_LOSS,
                                 )
-
-                                # T1-K3: Emergency exit cooldown — blacklist coin
-                                # Prevent immediate re-entry into a crashing coin
-                                if exit_reason in _emergency_reasons:
+                                if exit_reason in emergency_reasons:
                                     cooldown_sec = getattr(
                                         self.config,
                                         'emergency_exit_cooldown_sec',
-                                        1800,  # 30 min default
+                                        1800,
                                     )
                                     self._add_to_blacklist(
                                         self.active_coin,
@@ -5235,7 +5294,6 @@ class MultiCoinGridController(ControllerBase):
                                         f"🚫 T1-K3: {self.active_coin} blacklisted "
                                         f"for {cooldown_sec // 60}m after {exit_reason}"
                                     )
-
                             return actions
                     except Exception as e:
                         self.logger().error(f"❌ Error creating stop action for exit: {e}")
