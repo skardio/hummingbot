@@ -179,6 +179,52 @@ class TestFix003BucketCleanupDelivery(unittest.TestCase):
         self.controller.bucket_tracker.clear_coin.assert_not_called()
         self.assertEqual(self.controller.active_coins["XRP-USD"], "new")
 
+    def test_terminal_cleanup_survives_exposure_write_failure(self):
+        class FailOnceExposure(dict):
+            def __init__(self, values):
+                super().__init__(values)
+                self.failed = False
+
+            def __delitem__(self, key):
+                if key == "XRP-USD" and not self.failed:
+                    self.failed = True
+                    raise RuntimeError("state write failed once")
+                return super().__delitem__(key)
+
+        executor = _make_executor("e1", Decimal("1.0"), trading_pair="XRP-USD")
+        self.controller.executors_info = [executor]
+        self.controller.active_coins["XRP-USD"] = "e1"
+        self.controller.entry_prices["XRP-USD"] = Decimal("1")
+        self.controller.current_exposure_per_coin = FailOnceExposure(
+            {"XRP-USD": Decimal("40")}
+        )
+        self.controller.total_exposure = Decimal("40")
+
+        self.controller._sync_risk_state()
+
+        self.controller.risk_manager.register_close_trade.assert_called_once()
+        self.controller.budget_allocator.release.assert_not_called()
+        self.controller.bucket_tracker.clear_coin.assert_not_called()
+        self.assertEqual(self.controller.active_coins["XRP-USD"], "e1")
+        self.assertIn("XRP-USD", self.controller.entry_prices)
+        self.assertEqual(
+            self.controller._pending_position_cleanups["XRP-USD"], "e1"
+        )
+        self.assertEqual(
+            self.controller.current_exposure_per_coin["XRP-USD"],
+            Decimal("40"),
+        )
+
+        self.controller._sync_risk_state()
+
+        self.controller.budget_allocator.release.assert_called_once_with("e1")
+        self.controller.bucket_tracker.clear_coin.assert_called_once_with("XRP-USD")
+        self.controller.risk_manager.register_close_trade.assert_called_once()
+        self.controller.risk_manager.release_allocation.assert_called_once_with("XRP-USD")
+        self.assertNotIn("XRP-USD", self.controller.active_coins)
+        self.assertNotIn("XRP-USD", self.controller.current_exposure_per_coin)
+        self.assertEqual(self.controller.total_exposure, Decimal("0"))
+
     def test_explicit_handover_also_drives_cleanup(self):
         """enqueue_realised_executor() (the FIX-002 hand-over path) must also
         drive bucket/budget cleanup, not only the executors_info fallback."""

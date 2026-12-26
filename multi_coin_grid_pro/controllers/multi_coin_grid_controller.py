@@ -6336,6 +6336,13 @@ class MultiCoinGridController(ControllerBase):
                     return True  # Assume it's still active during grace period
             # Executor doesn't exist or is not active - check why it failed
             failed_executor = self._get_executor_info(self.active_executor_id)
+            if failed_executor is None:
+                self.logger().warning(
+                    "Executor %s is temporarily absent from executors_info; "
+                    "treating ownership as conservatively active",
+                    self.active_executor_id[:8],
+                )
+                return True
 
             # CRITICAL: Check for NL-restriction errors FIRST (immediate blacklist, no retry)
             # Note: Check custom_info for nl_restricted flag set by executor
@@ -6442,39 +6449,11 @@ class MultiCoinGridController(ControllerBase):
                         f"Executor {self.active_executor_id[:8]}... failed with close_type: {close_type}"
                     )
 
-            # Clear tracking and reset exposure
             self.logger().warning(
-                f"⚠️  Tracked executor {self.active_executor_id[:8]}... "
-                f"not found or inactive - clearing state and resetting exposure"
+                "Tracked executor %s is inactive; terminal cleanup uses the "
+                "confirmed-close/reconciliation path",
+                self.active_executor_id[:8],
             )
-            # Reset exposure for the active coin if it exists
-            if self.active_coin and self.active_coin in self.current_exposure_per_coin:
-                old_exposure = self.current_exposure_per_coin[self.active_coin]
-                self.total_exposure -= old_exposure
-                del self.current_exposure_per_coin[self.active_coin]
-                self.logger().info(
-                    f"📊 Reset exposure: {self.active_coin} (was €{old_exposure:.2f}), "
-                    f"Total now €{self.total_exposure:.2f}"
-                )
-            # MULTI-COIN: Also remove from active_coins
-            if self.active_coin and self.active_coin in self.active_coins:
-                # US-004: Release budget reservation for this executor
-                executor_id = self.active_coins[self.active_coin]
-                self.budget_allocator.release(executor_id)
-                del self.active_coins[self.active_coin]
-                self.logger().info(f"📊 Removed {self.active_coin} from active_coins: {list(self.active_coins.keys())}")
-
-            # BUG FIX: Clean up executor creation time tracking
-            if hasattr(self, '_executor_creation_times') and self.active_executor_id in self._executor_creation_times:
-                del self._executor_creation_times[self.active_executor_id]
-
-            # MEMORY LEAK FIX: Clean up price history for this coin
-            if self.active_coin and self.active_coin in self.price_history_for_volatility:
-                del self.price_history_for_volatility[self.active_coin]
-                self.logger().debug(f"🧹 Cleaned up price history for {self.active_coin}")
-
-            self.active_executor_id = None
-            self.active_coin = None
             return False
 
         return True
@@ -6653,10 +6632,10 @@ class MultiCoinGridController(ControllerBase):
         trading_pair: Optional[str],
         executor_id: Optional[str],
         reason: str = "confirmed_close",
-    ) -> None:
+    ) -> bool:
         """Clear entry/exposure only after the executor is confirmed closed."""
         if not trading_pair:
-            return
+            return True
         tracked_executor_id = self.active_coins.get(trading_pair)
         if (
             tracked_executor_id is None
@@ -6664,6 +6643,12 @@ class MultiCoinGridController(ControllerBase):
             and self.active_executor_id
         ):
             tracked_executor_id = self.active_executor_id
+        if (
+            tracked_executor_id is None
+            and reason == "reconciled_executor_absent"
+            and trading_pair in self.current_exposure_per_coin
+        ):
+            tracked_executor_id = executor_id
         if not executor_id or tracked_executor_id != executor_id:
             self.logger().debug(
                 "[CLOSE_OWNERSHIP] pair=%s ignored executor_id=%s current=%s",
@@ -6671,7 +6656,28 @@ class MultiCoinGridController(ControllerBase):
                 executor_id,
                 tracked_executor_id,
             )
-            return
+            return True
+
+        if trading_pair in self.current_exposure_per_coin:
+            exposure = self.current_exposure_per_coin[trading_pair]
+            try:
+                self._update_exposure_tracking(trading_pair, -exposure)
+            except Exception as exc:
+                pending = getattr(self, "_pending_position_cleanups", None)
+                if pending is None:
+                    pending = self._pending_position_cleanups = {}
+                pending[trading_pair] = executor_id
+                self.logger().warning(
+                    "[EXPOSURE_RETAINED] pair=%s reason=%s detail=%s",
+                    trading_pair,
+                    reason,
+                    exc,
+                )
+                return False
+            self.logger().info(
+                f"📊 Cleared exposure tracking for {trading_pair} after confirmed close "
+                f"(was €{exposure:.2f}, reason={reason})"
+            )
 
         if trading_pair in self.entry_prices:
             entry_price = self.entry_prices[trading_pair]
@@ -6685,14 +6691,6 @@ class MultiCoinGridController(ControllerBase):
             self.logger().info(
                 f"📌 Cleared entry price tracking for {trading_pair} after confirmed close "
                 f"(was €{entry_price:.4f}, reason={reason})"
-            )
-
-        if trading_pair in self.current_exposure_per_coin:
-            exposure = self.current_exposure_per_coin[trading_pair]
-            self._update_exposure_tracking(trading_pair, -exposure)
-            self.logger().info(
-                f"📊 Cleared exposure tracking for {trading_pair} after confirmed close "
-                f"(was €{exposure:.2f}, reason={reason})"
             )
 
         if hasattr(self, 'budget_allocator'):
@@ -6726,6 +6724,22 @@ class MultiCoinGridController(ControllerBase):
         if executor_id and getattr(self, "_pending_pair_exit", None) == (trading_pair, executor_id):
             self._pending_pair_exit = None
             self.logger().info("[PAIR_BREAKER] close confirmed pair=%s reason=%s", trading_pair, reason)
+        pending = getattr(self, "_pending_position_cleanups", None)
+        if pending is not None:
+            pending.pop(trading_pair, None)
+        return True
+
+    def _retry_pending_position_cleanups(self) -> None:
+        pending = getattr(self, "_pending_position_cleanups", None)
+        if not pending:
+            return
+        for trading_pair, executor_id in list(pending.items()):
+            if self._clear_position_tracking_after_confirmed_close(
+                trading_pair,
+                executor_id,
+                reason="retry_confirmed_close",
+            ):
+                self.risk_manager.release_allocation(trading_pair)
 
     def _fee_aware_non_emergency_exit_allowed(
         self,
@@ -7266,6 +7280,7 @@ class MultiCoinGridController(ControllerBase):
         Memory cleanup moved to control_loop() for better frequency and comprehensive coverage.
         """
         now = self.market_data_provider.time()
+        self._retry_pending_position_cleanups()
 
         # FIX-003: position/bucket/budget cleanup and realised PnL propagation
         # (FIX-002, below) share one collection call. Both concerns are "this
@@ -7308,29 +7323,15 @@ class MultiCoinGridController(ControllerBase):
                 release_current_allocation[executor.id] = (
                     current_owner is None or current_owner == executor.id
                 )
-                self._clear_position_tracking_after_confirmed_close(
+                cleanup_complete = self._clear_position_tracking_after_confirmed_close(
                     trading_pair=trading_pair,
                     executor_id=executor.id,
                     reason="executor_terminated",
                 )
-                if trading_pair and trading_pair in self.active_coins:
-                    if self.active_coins[trading_pair] == executor.id:
-                        # Release budget reservation before removing from active_coins
-                        if hasattr(self, 'budget_allocator'):
-                            self.budget_allocator.release(executor.id)
-                        del self.active_coins[trading_pair]
-                        self.logger().info(
-                            f"🧹 Cleanup: Removed {trading_pair} from active_coins (executor terminated)"
-                        )
-                        # Item 9: Release bucket exposure when executor closes
-                        try:
-                            self.bucket_tracker.clear_coin(trading_pair)
-                        except Exception as _bte:
-                            self.logger().warning(f"⚠️  Bucket tracker clear_coin failed: {_bte}")
-                        # MEMORY LEAK FIX: Clean up price history for this coin
-                        if trading_pair in self.price_history_for_volatility:
-                            del self.price_history_for_volatility[trading_pair]
-                            self.logger().debug(f"🧹 Cleaned up price history for {trading_pair}")
+                release_current_allocation[executor.id] = (
+                    release_current_allocation.get(executor.id, False)
+                    and cleanup_complete
+                )
 
         # FIX-002: Track realised PnL for closed executors exactly once.
         #
@@ -8405,9 +8406,13 @@ class MultiCoinGridController(ControllerBase):
                     )
                 continue
             self.logger().warning(f"🧹 Exposure reconcile: {symbol} executor absent ≥{grace:.0f}s, no inventory - releasing")
-            self._clear_position_tracking_after_confirmed_close(symbol, executor_id, reason="reconciled_executor_absent")
-            self.risk_manager.release_allocation(symbol)
-            self._exposure_absent_since.pop(symbol, None)
+            if self._clear_position_tracking_after_confirmed_close(
+                symbol,
+                executor_id,
+                reason="reconciled_executor_absent",
+            ):
+                self.risk_manager.release_allocation(symbol)
+                self._exposure_absent_since.pop(symbol, None)
 
     def _open_orders_for_pair(self, symbol: str) -> Optional[List]:
         """Return open connector orders for one pair; None means state is not provable."""
@@ -9500,26 +9505,21 @@ class MultiCoinGridController(ControllerBase):
             symbol: Trading pair symbol
             amount: Amount to add (positive) or remove (negative)
         """
-        try:
-            current = self.current_exposure_per_coin.get(symbol, Decimal("0"))
-            new_exposure = current + amount
+        current = self.current_exposure_per_coin.get(symbol, Decimal("0"))
+        new_exposure = current + amount
+        new_total = self.total_exposure - current + max(new_exposure, Decimal("0"))
 
-            if new_exposure <= 0:
-                # Remove from tracking
-                if symbol in self.current_exposure_per_coin:
-                    del self.current_exposure_per_coin[symbol]
-                self.total_exposure -= current
-            else:
-                # Update tracking
-                self.total_exposure = self.total_exposure - current + new_exposure
-                self.current_exposure_per_coin[symbol] = new_exposure
+        if new_exposure <= 0:
+            if symbol in self.current_exposure_per_coin:
+                del self.current_exposure_per_coin[symbol]
+        else:
+            self.current_exposure_per_coin[symbol] = new_exposure
+        self.total_exposure = new_total
 
-            self.logger().debug(
-                f"📊 Exposure updated: {symbol} = €{new_exposure:.2f}, "
-                f"Total = €{self.total_exposure:.2f}"
-            )
-        except Exception as e:
-            self.logger().error(f"❌ Error updating exposure tracking: {e}")
+        self.logger().debug(
+            f"📊 Exposure updated: {symbol} = €{new_exposure:.2f}, "
+            f"Total = €{self.total_exposure:.2f}"
+        )
 
     def _check_entry_trend_filter(self, trading_pair: str) -> bool:
         """Return whether a pair meets the configured minimum trend score.
@@ -13513,22 +13513,8 @@ class MultiCoinGridController(ControllerBase):
         if not executor_exists:
             self.logger().warning(
                 f"⚠️  Executor {self.active_executor_id[:8]}... not found - "
-                f"already stopped or never created"
+                f"retaining ownership until reconciliation confirms closure or creation failure"
             )
-            # Clear state since executor doesn't exist
-            # MULTI-COIN: Also remove from active_coins
-            if self.active_coin and self.active_coin in self.active_coins:
-                # US-004: Release budget reservation for this executor
-                executor_id = self.active_coins[self.active_coin]
-                self.budget_allocator.release(executor_id)
-                del self.active_coins[self.active_coin]
-                self.logger().info(f"📊 Removed {self.active_coin} from active_coins: {list(self.active_coins.keys())}")
-                # MEMORY LEAK FIX: Clean up price history for this coin
-                if self.active_coin in self.price_history_for_volatility:
-                    del self.price_history_for_volatility[self.active_coin]
-                    self.logger().debug(f"🧹 Cleaned up price history for {self.active_coin}")
-            self.active_executor_id = None
-            self.active_coin = None
             return None
 
         # Ensure controller_id is set (fallback to controller_name if id is None)

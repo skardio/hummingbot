@@ -397,24 +397,21 @@ class TestMultiCoinGridController:
         # With negative trend on active coin, should allow switch even if min_hold_time not passed
         assert isinstance(should_switch, bool)
 
-    async def test_exposure_tracking_reset(self, controller):
-        """Test that exposure is reset when executor becomes inactive"""
+    async def test_exposure_tracking_is_retained_while_executor_snapshot_is_missing(self, controller):
+        """A missing orchestrator snapshot is not terminal evidence."""
         controller.active_coin = "XRP-EUR"
         controller.active_executor_id = "test_executor_123"
         controller.total_exposure = Decimal("120")
         controller.current_exposure_per_coin = {"XRP-EUR": Decimal("120")}  # Use correct attribute name
 
-        # Mock executor as inactive (not found)
+        # Mock temporary snapshot absence (not found)
         controller.executors_info = []
 
-        # Check if executor is actually active (should return False and reset exposure)
         is_active = controller._is_executor_actually_active()
 
-        assert is_active is False
-        # Exposure should be reset (subtracted from total_exposure)
-        # After reset: total_exposure = 120 - 120 = 0
-        assert controller.total_exposure == Decimal("0")
-        assert controller.current_exposure_per_coin.get("XRP-EUR", Decimal("0")) == Decimal("0")
+        assert is_active is True
+        assert controller.total_exposure == Decimal("120")
+        assert controller.current_exposure_per_coin["XRP-EUR"] == Decimal("120")
 
     async def test_create_grid_action_validation(self, controller, mock_connector):
         """Test that grid action creation validates all parameters"""

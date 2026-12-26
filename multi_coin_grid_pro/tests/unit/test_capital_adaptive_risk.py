@@ -1124,6 +1124,45 @@ class TestBucketReservationLifecycle:
         ctrl.bucket_tracker.can_add("AVAX-USDT", 360.0)
         assert ctrl.bucket_tracker.get_coin_total("DOT-USDT") == pytest.approx(40.0)
 
+    def test_real_exposure_state_write_failure_rolls_back_everything(self):
+        class FailingExposureWrite(dict):
+            def __setitem__(self, key, value):
+                if key == "DOT-USDT":
+                    raise RuntimeError("simulated exposure state write failure")
+                return super().__setitem__(key, value)
+
+        ctrl = self._ctrl()
+        action = self._action()
+        ctrl.pair_volumes["DOT-USDT"] = 50_000_000
+        ctrl.pair_spreads["DOT-USDT"] = 0.001
+        ctrl.current_exposure_per_coin = FailingExposureWrite(
+            {"AVAX-USDT": D("33")}
+        )
+        ctrl.total_exposure = D("33")
+        ctrl.active_coins = {}
+        ctrl.budget_allocator.reserve(
+            "existing", "AVAX-USDT", D("33"), 7, 999.0
+        )
+        ctrl.bucket_tracker.set_pending("AVAX-USDT", 33.0)
+        ctrl.risk_manager.register_open_trade(
+            symbol="AVAX-USDT",
+            notional=D("33"),
+            now=999.0,
+        )
+
+        assert ctrl._register_grid_reservations(
+            "DOT-USDT", action, 1000.0, primary=True
+        ) is False
+
+        assert ctrl.current_exposure_per_coin == {"AVAX-USDT": D("33")}
+        assert ctrl.total_exposure == D("33")
+        assert ctrl.active_coins == {}
+        assert ctrl.budget_allocator.total_reserved == D("33")
+        assert ctrl.bucket_tracker.get_coin_total("DOT-USDT") == pytest.approx(0.0)
+        assert ctrl.bucket_tracker.get_coin_total("AVAX-USDT") == pytest.approx(33.0)
+        assert ctrl.risk_manager.total_open_notional == D("33")
+        assert ctrl.active_executor_id is None
+
     def test_additional_slot_does_not_replace_legacy_primary_reference(self):
         ctrl = self._ctrl()
         ctrl.active_executor_id = "primary"

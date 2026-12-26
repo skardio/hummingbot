@@ -1,16 +1,19 @@
 """Offline regression tests. No exchange client is started."""
 import asyncio
 import unittest
-from types import SimpleNamespace
+from decimal import Decimal
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from hummingbot.connector.exchange.bitget.bitget_exchange import BitgetExchange
 from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 from hummingbot.strategy_v2.models.executors import EarlyStopReason
 from multi_coin_grid_pro.core.reason_codes import ReasonCode, Stage
+from multi_coin_grid_pro.core.risk_buckets import BucketExposureTracker, MarketMetrics
 from multi_coin_grid_pro.observability.console_reporter import ConsoleReporter
 from multi_coin_grid_pro.spot_bitget.controller import BitgetAPIOrderBookDataSource, SpotGridBitgetController
 from multi_coin_grid_pro.spot_bitget.volatility import isolation_check, ticker_sample
+from multi_coin_grid_pro.utils.budget_allocator import BudgetAllocator
 
 PAIR = "MTX-USDT"
 REFS = {"BTC-USDT", "ETH-USDT", "SOL-USDT", "BNB-USDT", "AVAX-USDT", "LINK-USDT"}
@@ -98,6 +101,119 @@ class TestBitgetController(unittest.TestCase):
         self.now = now
         self.c.trend_calculator.get_trend.return_value = SimpleNamespace(current_price=price)
         self.c.connector.spot_ticker_batch.return_value = batch(price, now) if rows is None else rows
+
+    def seed_missing_executor_with_open_buy(self, elapsed, pool=True):
+        c = self.c
+        self.now = 1000 + elapsed
+        c.monitored_coins = POOL.copy() if pool else []
+        c.active_coins = {PAIR: "x"}
+        c.active_coin, c.active_executor_id = PAIR, "x"
+        c.executors_info = []
+        c._executor_creation_times = {"x": 1000}
+        c.current_exposure_per_coin = {PAIR: Decimal("42.50")}
+        c.total_exposure = Decimal("42.50")
+        c.coin_error_count = {}
+        c.auto_blacklisted_coins = set()
+        c.max_errors_per_coin = 5
+        c.price_history_for_volatility = {PAIR: []}
+        c.global_risk_manager = Mock()
+        c.budget_allocator = BudgetAllocator()
+        c.budget_allocator.reserve("x", PAIR, Decimal("42.50"), 4, 1000)
+        c.bucket_tracker = BucketExposureTracker(425.0)
+        c.bucket_tracker.set_pending(
+            PAIR,
+            42.5,
+            MarketMetrics(volume_24h_usd=3_000_000, spread_pct=0.1),
+        )
+        c.risk_manager = SimpleNamespace(
+            daily_loss_pct=0,
+            switch_cooldown_remaining=lambda now: 0,
+            release_allocation=Mock(),
+            note_exit=Mock(),
+        )
+        c.connector.ready = True
+        c.connector.current_timestamp = self.now
+        c.connector._last_poll_timestamp = self.now
+        c.connector.get_balance = Mock(return_value=Decimal("0"))
+        c.connector.get_available_balance = Mock(return_value=Decimal("382.5"))
+        c.connector.in_flight_orders = {
+            "buy-x": SimpleNamespace(
+                trading_pair=PAIR,
+                client_order_id="buy-x",
+                is_open=True,
+            )
+        }
+        c.config.balance_max_age_seconds = 120
+        c.config.exposure_reconcile_grace_seconds = 120
+        c._exposure_absent_since = {}
+        c._reconcile_stale_exposure = MethodType(
+            SpotGridBitgetController._reconcile_stale_exposure, c
+        )
+        c._is_executor_actually_active = MethodType(
+            SpotGridBitgetController._is_executor_actually_active, c
+        )
+        c.api_error_paused = True
+        c.api_error_paused_at = 1000
+        c.consecutive_api_errors = 1
+        c.should_exit_position = Mock(return_value=None)
+        c.trend_calculator.trends = {}
+        c._pair_exit_pending = Mock(return_value=False)
+        c._pair_blocks = {}
+        return c
+
+    def assert_missing_executor_state_preserved(self, c):
+        self.assertEqual(c.active_coins[PAIR], "x")
+        self.assertEqual(c.active_coin, PAIR)
+        self.assertEqual(c.active_executor_id, "x")
+        self.assertEqual(c.total_exposure, Decimal("42.50"))
+        self.assertEqual(c.current_exposure_per_coin[PAIR], Decimal("42.50"))
+        self.assertEqual(c.budget_allocator.total_reserved, Decimal("42.50"))
+        self.assertAlmostEqual(c.bucket_tracker.get_coin_total(PAIR), 42.5)
+        c.risk_manager.release_allocation.assert_not_called()
+        self.assertEqual(c.coin_error_count, {})
+        self.assertNotIn(PAIR, c.auto_blacklisted_coins)
+
+    def test_full_cycle_missing_executor_preserves_open_buy_state(self):
+        for elapsed in (31, 121):
+            for pool in (False, True):
+                for breaker in (False, True):
+                    with self.subTest(elapsed=elapsed, pool=pool, breaker=breaker):
+                        c = self.seed_missing_executor_with_open_buy(elapsed, pool)
+                        c.circuit_breaker_active = breaker
+                        c._create_stop_action = Mock(return_value=None)
+                        c.determine_executor_actions()
+                        self.assert_missing_executor_state_preserved(c)
+
+    def test_stop_action_missing_snapshot_preserves_state(self):
+        c = self.seed_missing_executor_with_open_buy(121, True)
+        c.circuit_breaker_active = True
+        c._is_executor_actually_active = Mock(return_value=True)
+        c._create_stop_action = MethodType(
+            SpotGridBitgetController._create_stop_action, c
+        )
+
+        self.assertEqual(c.determine_executor_actions(), [])
+        self.assert_missing_executor_state_preserved(c)
+
+    def test_full_normal_selection_cycle_treats_missing_executor_as_active(self):
+        c = self.seed_missing_executor_with_open_buy(121, True)
+        c.circuit_breaker_active = False
+        c.api_error_paused = False
+        c._last_detected_regime = "CHOP"
+        c._last_regime_score = None
+        c._monitor_stop_loss_and_volatility = Mock()
+        c.market_regime_filter = None
+        c._get_current_max_slots = Mock(return_value=1)
+        c.grid_suitability_scorer = None
+        c.trend_calculator.get_top_n_coins.return_value = []
+        c.trend_calculator.trends = {}
+        c._create_stop_action = Mock(return_value=None)
+        c._create_grid_action = Mock(return_value=None)
+
+        c.determine_executor_actions()
+
+        self.assert_missing_executor_state_preserved(c)
+        self.assertEqual(c._create_grid_action.call_count, 0)
 
     def prime(self, price=100):
         self.feed(price, 1000)
