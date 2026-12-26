@@ -143,6 +143,8 @@ class SpotGridBitgetController(MultiCoinGridController):
         return duration, reason
 
     def _entry_market_supported(self, symbol: str) -> bool:
+        if not self._entry_pool_allows(symbol):
+            return False
         if (self._pair_exit_pending() or symbol in self._blocked_pairs()
                 or getattr(self, "circuit_breaker_active", False) is True):
             return False

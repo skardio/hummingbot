@@ -78,7 +78,7 @@ class ReasonCode(str, Enum):
     POSITION_LIMIT = "POSITION_LIMIT"
     INSUFFICIENT_RISK_BUDGET = "INSUFFICIENT_RISK_BUDGET"  # Risk headroom below minimum viable grid
 
-    # ===== EXECUTION (7 codes) =====
+    # ===== EXECUTION (8 codes) =====
     BLACKLIST = "BLACKLIST"
     SLOT_FULL = "SLOT_FULL"
     ALREADY_TRADING = "ALREADY_TRADING"
@@ -86,6 +86,7 @@ class ReasonCode(str, Enum):
     NOT_TRADEABLE = "NOT_TRADEABLE"
     ORDERBOOK_ERROR = "ORDERBOOK_ERROR"
     INSUFFICIENT_BUDGET = "INSUFFICIENT_BUDGET"  # US-004: Not enough free capital
+    NOT_IN_MONITORED_POOL = "NOT_IN_MONITORED_POOL"
 
     # ===== EDGE_GATE (1 code) =====
     EDGE_GATE_REJECTED = "EDGE_GATE_REJECTED"  # ST-12: Grid spread too small to cover fees

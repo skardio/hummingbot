@@ -178,6 +178,58 @@ class TestBitgetController(unittest.TestCase):
                 self.assertIn("GLOBAL", c._breaker_status())
                 self.assertEqual(c._blocked_pairs(), set())
 
+    def test_removed_coin_is_excluded_before_ranking_and_after_reintroduction(self):
+        c = self.c
+        c.monitored_coins = ["OTHER-USDT"]
+        c.trend_calculator.trends = {PAIR: Mock(), "OTHER-USDT": Mock()}
+
+        self.assertEqual(c._entry_pool_exclusions(), {PAIR})
+        self.assertFalse(c._entry_pool_allows(PAIR))
+        self.assertTrue(c._entry_pool_allows("OTHER-USDT"))
+
+        c.monitored_coins.append(PAIR)
+        self.assertTrue(c._entry_pool_allows(PAIR))
+
+    def test_stale_cache_cannot_return_through_fallback(self):
+        c = self.c
+        c.monitored_coins = ["OTHER-USDT"]
+        c.trend_calculator._debug_info = {
+            "top_10": [("BEST-USDT", 3.0), (PAIR, 2.0), ("OTHER-USDT", 1.0)]
+        }
+        c.active_coins = {}
+        c._risk_budget_admits_slot = Mock(return_value=True)
+        c._check_smart_entry_filter = Mock(return_value=True)
+        c._check_multi_timeframe_buy = Mock(return_value=True)
+        c._check_multi_timeframe_buy_conditions = Mock(return_value=True)
+
+        selected = c._select_entry_fallback(set(), True, [])
+
+        self.assertEqual(selected, "OTHER-USDT")
+        c._check_smart_entry_filter.assert_called_once_with("OTHER-USDT")
+
+    def test_empty_pool_blocks_entry_but_preserves_active_exit_handling(self):
+        c = self.c
+        stop = SimpleNamespace(executor_id="x")
+        c.monitored_coins = []
+        c.trend_calculator.trends = {PAIR: Mock()}
+        c._check_professional_exit_signals = Mock(return_value=[stop])
+        c._monitor_stop_loss_and_volatility = Mock()
+
+        actions = c.determine_executor_actions()
+
+        self.assertEqual(actions, [stop])
+        c._monitor_stop_loss_and_volatility.assert_called_once()
+        self.assertFalse(c._new_entry_pool_available())
+        self.assertIsNone(c._create_grid_action(PAIR))
+
+    def test_other_connectors_keep_existing_pool_behavior(self):
+        c = self.c
+        c.config.connector_name = "kraken"
+        c.monitored_coins = []
+
+        self.assertTrue(c._new_entry_pool_available())
+        self.assertTrue(c._entry_pool_allows(PAIR))
+
     def test_no_trigger_below_threshold_or_outside_window(self):
         self.prime()
         self.feed(104.99, 1030)

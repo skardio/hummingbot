@@ -529,6 +529,7 @@ def test_base_grid_script_preserves_only_proven_kraken_live_archiving(
 def test_live_entry_and_grid_factory_block_only_v3_pairs(pair, allowed):
     controller = object.__new__(SpotGridBitgetController)
     controller.config = SpotGridBitgetConfig(paper_trading=False)
+    controller.monitored_coins = [pair]
     source = object.__new__(BitgetAPIOrderBookDataSource)
     source._v3_pairs = {"rSPY-USDT"}
     controller.connector = SimpleNamespace(order_book_tracker=SimpleNamespace(_data_source=source))
@@ -585,6 +586,7 @@ def test_bitget_entry_uses_same_route_source_for_live_and_paper(paper):
     controller.connector = SimpleNamespace(
         order_book_tracker=SimpleNamespace(_data_source=source)
     )
+    controller.monitored_coins = ["BTC-USDT", "rSPY-USDT"]
     controller.logger = MagicMock(return_value=MagicMock())
 
     assert controller._live_bitget_order_book_source() is source

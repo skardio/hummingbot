@@ -4485,8 +4485,9 @@ class MultiCoinGridController(ControllerBase):
             )
         self._risk_block_new_entries = risk_block_new_entries
 
-        # Check if we have data
-        if not self.trend_calculator or not self.monitored_coins:
+        # Check if the trend calculator exists. An empty Bitget Spot monitor pool
+        # blocks new entries below, but must not suppress active-position exits.
+        if not self.trend_calculator:
             self.logger().debug("⚠️  No trend data available yet")
             return actions
 
@@ -4538,6 +4539,9 @@ class MultiCoinGridController(ControllerBase):
                 # Do not fall through to rotation or create a new executor on the trigger tick.
                 self._request_breaker_exit(actions)
                 return actions
+
+        if not self._new_entry_pool_available():
+            return actions
 
         # Find best coin
         self.logger().info("🔎 Analyzing coins for best trading opportunity...")
@@ -4665,6 +4669,7 @@ class MultiCoinGridController(ControllerBase):
                 | set(exit_cooldown_map.keys())
                 | self._blocked_pairs()
                 | blacklisted_coins  # Story A2: Add session blacklist
+                | self._entry_pool_exclusions()
             )
             if excluded_coins:
                 self.logger().debug(f"🚫 Excluding coins: {excluded_coins}")
@@ -5481,6 +5486,8 @@ class MultiCoinGridController(ControllerBase):
 
                         for i, (fallback_coin, fallback_trend) in enumerate(
                                 top_10[1:], start=2):  # Skip #1 (already rejected)
+                            if not self._entry_pool_allows(fallback_coin):
+                                continue
                             if fallback_coin in excluded_coins:
                                 self.logger().debug(f"   {i}. {fallback_coin}: SKIPPED (excluded)")
                                 continue
@@ -5549,6 +5556,8 @@ class MultiCoinGridController(ControllerBase):
                         excluded_coins = config_blacklist | self.auto_blacklisted_coins | self._blocked_pairs()
 
                         for i, (fallback_coin, fallback_trend) in enumerate(top_10[1:], start=2):
+                            if not self._entry_pool_allows(fallback_coin):
+                                continue
                             if fallback_coin in excluded_coins:
                                 continue
                             if self._is_trading_pair_tradeable(fallback_coin):
@@ -6052,6 +6061,8 @@ class MultiCoinGridController(ControllerBase):
                     break
 
                 # Skip if coin is already active (shouldn't happen due to exclusion, but safety check)
+                if not self._entry_pool_allows(candidate_coin):
+                    continue
                 if candidate_coin in self._blocked_pairs():
                     continue
                 if candidate_coin in self.active_coins:
@@ -8561,8 +8572,70 @@ class MultiCoinGridController(ControllerBase):
         except Exception as e:
             self.logger().debug(f"Failed to emit risk budget denial for {symbol}: {e}")
 
+    def _bitget_spot_entry_pool_guard_enabled(self) -> bool:
+        connector = str(getattr(self.config, "connector_name", "")).removesuffix("_paper_trade")
+        return connector == "bitget" and str(getattr(self.config, "quote_asset", "")).upper() == "USDT"
+
+    def _reject_not_in_monitored_pool(self, symbol: str) -> None:
+        tick = getattr(self, "_entry_gate_tick", 0)
+        emitted = getattr(self, "_not_in_monitored_pool_ticks", None)
+        if emitted is None:
+            emitted = self._not_in_monitored_pool_ticks = {}
+        if emitted.get(symbol) == tick:
+            return
+        emitted[symbol] = tick
+
+        pool_size = len(getattr(self, "monitored_coins", []) or [])
+        self.logger().warning(
+            "[ENTRY_REJECTED] pair=%s reason_code=NOT_IN_MONITORED_POOL monitored_pool_size=%s",
+            symbol, pool_size,
+        )
+        event_logger = getattr(self, "event_logger", None)
+        if event_logger:
+            try:
+                event_logger.emit_gate_denied(
+                    correlation_id=f"not_in_monitored_pool_{symbol}_{tick}",
+                    symbol=symbol,
+                    stage=Stage.EXECUTION,
+                    reason_code=ReasonCode.NOT_IN_MONITORED_POOL,
+                    reason_msg="Candidate is not in the current monitored coin pool",
+                    metadata={"monitored_pool_size": pool_size},
+                    connector=self.config.connector_name,
+                )
+            except Exception as e:
+                self.logger().debug(f"Failed to emit monitored-pool denial for {symbol}: {e}")
+
+    def _new_entry_pool_available(self) -> bool:
+        if not self._bitget_spot_entry_pool_guard_enabled():
+            return True
+        if getattr(self, "monitored_coins", None):
+            return True
+        self._reject_not_in_monitored_pool("N/A")
+        return False
+
+    def _entry_pool_allows(self, symbol: str) -> bool:
+        if not self._bitget_spot_entry_pool_guard_enabled():
+            return True
+        if symbol in (getattr(self, "monitored_coins", None) or []):
+            return True
+        self._reject_not_in_monitored_pool(symbol)
+        self._last_entry_gate_rejection = "NOT_IN_MONITORED_POOL"
+        return False
+
+    def _entry_pool_exclusions(self) -> set:
+        if not self._bitget_spot_entry_pool_guard_enabled():
+            return set()
+        monitored = set(getattr(self, "monitored_coins", None) or [])
+        trends = getattr(getattr(self, "trend_calculator", None), "trends", {}) or {}
+        stale_candidates = set(trends) - monitored
+        for symbol in sorted(stale_candidates):
+            self._reject_not_in_monitored_pool(symbol)
+        return stale_candidates
+
     def _entry_candidate_allowed(self, symbol: str) -> bool:
         """Selection gate: fundable within the risk budget, then the (unchanged) SmartEntry filter."""
+        if not self._entry_pool_allows(symbol):
+            return False
         if not self._risk_budget_admits_slot(symbol):
             self._last_entry_gate_rejection = "risk_budget"
             return False
@@ -8580,6 +8653,8 @@ class MultiCoinGridController(ControllerBase):
             return None
         top_10 = self.trend_calculator._debug_info.get('top_10', [])
         for i, (fallback_coin, fallback_trend) in enumerate(top_10[1:], start=2):
+            if not self._entry_pool_allows(fallback_coin):
+                continue
             if fallback_coin in self.active_coins:
                 self.logger().debug(f"   {i}. {fallback_coin}: SKIPPED (already active)")
                 continue
@@ -12331,6 +12406,9 @@ class MultiCoinGridController(ControllerBase):
             self.logger().warning(
                 f"⚠️  Position limits exceeded for {symbol} ({final_amount_quote}) - skipping grid creation"
             )
+            return None
+
+        if not self._entry_pool_allows(symbol):
             return None
 
         # Phase 4.4: Smart Refill Logic - Check if we should rebuild grid

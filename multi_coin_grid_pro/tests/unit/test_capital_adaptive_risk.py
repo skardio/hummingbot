@@ -396,6 +396,7 @@ class TestSelectionOnlyPicksFundableCoins:
 
     def _ctrl(self, equity=EQUITY):
         ctrl = ready(bitget_config, "USDT", D(equity))
+        ctrl.monitored_coins = ["JCT-USDT", "AIN-USDT", "DOT-USDT", "Q-USDT", "NEAR-USDT"]
         ctrl.pair_volumes = {"JCT-USDT": 3_556_104, "AIN-USDT": 1_335_408, "DOT-USDT": 40_000_000}
         ctrl.pair_spreads = {"JCT-USDT": 0.00142, "AIN-USDT": 0.00137, "DOT-USDT": 0.0002}
         ctrl._check_smart_entry_filter = Mock(return_value=True)
