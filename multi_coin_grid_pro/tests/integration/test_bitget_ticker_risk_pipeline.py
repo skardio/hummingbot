@@ -63,6 +63,7 @@ def bare_controller(exchange="bitget", quote="USDT"):
     controller.pair_volumes = {}
     controller.pair_spreads = {}
     controller.current_exposure_per_coin = {}
+    controller.auto_blacklisted_coins = set()
     controller.total_exposure = Decimal("0")
     controller.bucket_tracker = RiskBucketExposureTracker(164.05)
     controller._update_monitored_coins_from_pool = AsyncMock()
@@ -243,6 +244,113 @@ def v3_aware_controller(v3_pairs, max_coins=2):
     controller._subscribe_to_orderbook = MagicMock()
     controller._unsubscribe_from_orderbook = MagicMock()
     return controller
+
+
+def test_dynamic_pair_manager_preserves_full_fresh_qualified_rank_and_blacklist():
+    manager = DynamicPairManager(
+        connector=MagicMock(),
+        quote_asset="USDT",
+        max_active_pairs=30,
+        min_volume_24h=2_000_000,
+        max_spread_pct=0.2,
+        blacklist=["BLOCKED-USDT"],
+    )
+    manager.last_scan_started = 100.0
+    for i in range(80):
+        pair = f"P{i:02d}-USDT"
+        metric = PairMetrics(
+            symbol=pair,
+            volume_24h=5_000_000 - i,
+            spread_pct=0.1,
+            last_scanned=100.0,
+        )
+        metric.calculate_score()
+        manager.all_pairs[pair] = metric
+
+    blocked = PairMetrics(
+        symbol="BLOCKED-USDT",
+        volume_24h=10_000_000,
+        spread_pct=0.1,
+        last_scanned=100.0,
+    )
+    blocked.calculate_score()
+    manager.all_pairs[blocked.symbol] = blocked
+    stale = PairMetrics(
+        symbol="STALE-USDT",
+        volume_24h=10_000_000,
+        spread_pct=0.1,
+        last_scanned=99.0,
+    )
+    stale.calculate_score()
+    manager.all_pairs[stale.symbol] = stale
+
+    active = manager._select_best_pairs(30)
+
+    assert len(active) == 30
+    assert "BLOCKED-USDT" not in active
+    assert "STALE-USDT" not in active
+    assert len(manager.candidate_pairs) == 50
+    assert "P79-USDT" in manager.candidate_pairs
+
+
+def test_rotation_skips_33_unproven_routes_and_fills_from_full_rank():
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 30
+    controller.config.min_24h_volume_usdt = 1_000_000
+    controller.config.min_24h_volume_eur = Decimal("1_000_000")
+    controller.config.coin_rotation_threshold = 1
+    controller.config.pool_membership_cooldown_seconds = 0
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.rotation_threshold = 1
+    controller.insufficient_balance_cooldown_seconds = 60
+    controller.monitored_coins = [f"OLD{i:02d}-USDT" for i in range(30)]
+    controller.coin_performance = {pair: 2 for pair in controller.monitored_coins}
+    controller._pool_join_time = {pair: 0 for pair in controller.monitored_coins}
+    candidates = [f"P{i:02d}-USDT" for i in range(80)]
+    controller.all_available_pairs = candidates
+    controller.pair_volumes = {
+        pair: 10_000_000 - i for i, pair in enumerate(candidates)
+    }
+    controller.pair_spreads = {pair: 0.001 for pair in candidates}
+    supported = set(candidates[33:])
+    controller._monitoring_market_supported = lambda pair: pair in supported
+    controller._monitoring_route_rejected = lambda pair: pair not in supported
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    controller._log_monitoring_selection = MagicMock()
+
+    controller._rotate_underperforming_coins()
+
+    assert len(controller.monitored_coins) == 30
+    assert set(controller.monitored_coins) == set(candidates[33:63])
+
+
+def test_rotation_keeps_only_17_when_only_17_supported_candidates_exist():
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 30
+    controller.config.min_24h_volume_usdt = 1_000_000
+    controller.config.min_24h_volume_eur = Decimal("1_000_000")
+    controller.config.coin_rotation_threshold = 1
+    controller.config.pool_membership_cooldown_seconds = 0
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.rotation_threshold = 1
+    controller.monitored_coins = [f"OLD{i:02d}-USDT" for i in range(30)]
+    controller.coin_performance = {pair: 2 for pair in controller.monitored_coins}
+    controller._pool_join_time = {pair: 0 for pair in controller.monitored_coins}
+    candidates = [f"P{i:02d}-USDT" for i in range(80)]
+    controller.all_available_pairs = candidates
+    controller.pair_volumes = {pair: 10_000_000 - i for i, pair in enumerate(candidates)}
+    controller.pair_spreads = {pair: 0.001 for pair in candidates}
+    supported = set(candidates[33:50])
+    controller._monitoring_market_supported = lambda pair: pair in supported
+    controller._monitoring_route_rejected = lambda pair: pair not in supported
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    controller._log_monitoring_selection = MagicMock()
+
+    controller._rotate_underperforming_coins()
+
+    assert controller.monitored_coins == candidates[33:50]
 
 
 async def run_initial_discovery(controller):

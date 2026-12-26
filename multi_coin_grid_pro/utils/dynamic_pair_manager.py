@@ -103,6 +103,7 @@ class DynamicPairManager:
         self.active_pairs: Set[str] = set()  # Currently active (Tier 1)
         self.candidate_pairs: List[str] = []  # Ranked candidates for promotion
         self.last_full_scan: float = 0.0
+        self.last_scan_started: float = 0.0
         self._scan_lock = asyncio.Lock()
 
     async def initialize(self) -> Set[str]:
@@ -136,6 +137,7 @@ class DynamicPairManager:
         async with self._scan_lock:
             try:
                 start_time = time.time()
+                self.last_scan_started = start_time
 
                 # Get all trading pairs from exchange
                 logger.info(f"📊 Fetching all {self.quote_asset} pairs from exchange...")
@@ -191,7 +193,10 @@ class DynamicPairManager:
                 # Log summary
                 qualified_pairs = [
                     p for p in self.all_pairs.values()
-                    if p.volume_24h >= self.min_volume_24h and p.spread_pct <= self.max_spread_pct
+                    if p.last_scanned >= start_time
+                    and p.volume_24h >= self.min_volume_24h
+                    and p.spread_pct <= self.max_spread_pct
+                    and p.symbol not in self.blacklist
                 ]
 
                 logger.info(f"✅ Full scan complete in {elapsed:.1f}s")
@@ -452,10 +457,11 @@ class DynamicPairManager:
         Returns:
             Set of pair symbols
         """
-        # Filter qualified pairs
+        # Only metrics from the latest complete scan may enter the current ranking.
         qualified = [
             p for p in self.all_pairs.values()
-            if p.volume_24h >= self.min_volume_24h
+            if p.last_scanned >= self.last_scan_started
+            and p.volume_24h >= self.min_volume_24h
             and p.spread_pct <= self.max_spread_pct
             and p.symbol not in self.blacklist
         ]
@@ -466,8 +472,8 @@ class DynamicPairManager:
         # Take top N
         selected = {p.symbol for p in sorted_pairs[:count]}
 
-        # Update candidate list (pairs that didn't make it but are close)
-        self.candidate_pairs = [p.symbol for p in sorted_pairs[count:count + 20]]
+        # Keep the full remainder available to connector-specific route validation.
+        self.candidate_pairs = [p.symbol for p in sorted_pairs[count:]]
 
         return selected
 
