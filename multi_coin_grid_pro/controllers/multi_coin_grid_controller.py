@@ -6663,10 +6663,11 @@ class MultiCoinGridController(ControllerBase):
             try:
                 self._update_exposure_tracking(trading_pair, -exposure)
             except Exception as exc:
-                pending = getattr(self, "_pending_position_cleanups", None)
-                if pending is None:
-                    pending = self._pending_position_cleanups = {}
-                pending[trading_pair] = executor_id
+                if reason != "reconciled_executor_absent":
+                    pending = getattr(self, "_pending_position_cleanups", None)
+                    if pending is None:
+                        pending = self._pending_position_cleanups = {}
+                    pending[trading_pair] = executor_id
                 self.logger().warning(
                     "[EXPOSURE_RETAINED] pair=%s reason=%s detail=%s",
                     trading_pair,

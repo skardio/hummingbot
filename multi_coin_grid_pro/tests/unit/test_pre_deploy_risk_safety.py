@@ -601,6 +601,77 @@ class TestStaleExposureReconciliation:
         self._tick(ctrl, 1300.0)  # idempotent
         assert ctrl.total_exposure == D("0")
 
+    @pytest.mark.parametrize(
+        "executor_back,order_back,stale_poll,inventory_back,should_keep",
+        [
+            (False, False, False, False, False),
+            (True, True, False, False, True),
+            (False, True, False, False, True),
+            (False, False, True, False, True),
+            (False, False, False, True, True),
+            (True, False, False, False, True),
+        ],
+    )
+    def test_reconciled_cleanup_write_failure_rechecks_current_state(
+        self, executor_back, order_back, stale_poll, inventory_back, should_keep
+    ):
+        class FailOnceExposure(dict):
+            def __init__(self, values):
+                super().__init__(values)
+                self.failed = False
+
+            def __delitem__(self, key):
+                if not self.failed and key == "AAA-USD":
+                    self.failed = True
+                    raise RuntimeError("simulated first delete failure")
+                return super().__delitem__(key)
+
+        ctrl = make_controller()
+        self._track(ctrl, amount="42.5")
+        ctrl.current_exposure_per_coin = FailOnceExposure(
+            {"AAA-USD": D("42.5")}
+        )
+        ctrl.connector = FakeConnector(
+            balances={"USD": 900, "AAA": 0},
+            available={"USD": 857.5},
+        )
+        self._tick(ctrl, 1000.0)
+        self._tick(ctrl, 1121.0)
+        assert ctrl.total_exposure == D("42.5")
+        assert ctrl.active_coins["AAA-USD"] == "e1"
+        assert getattr(ctrl, "_pending_position_cleanups", {}) == {}
+
+        if executor_back:
+            ctrl.executors_info = [make_executor("e1", "AAA-USD")]
+        if order_back:
+            ctrl.connector.in_flight_orders["buy-e1"] = SimpleNamespace(
+                trading_pair="AAA-USD",
+                client_order_id="buy-e1",
+                is_open=True,
+            )
+        if inventory_back:
+            ctrl.connector.balances["AAA"] = D("5")
+            ctrl.connector.mids["AAA-USD"] = D("20")
+            ctrl.connector.trading_rules["AAA-USD"] = rule()
+        if stale_poll:
+            ctrl.connector.ready = True
+            ctrl.connector._last_poll_timestamp = 1000.0
+            ctrl.connector.current_timestamp = 1400.0
+            ctrl.config.balance_max_age_seconds = 120
+
+        ctrl.market_data_provider.time = Mock(return_value=1122.0)
+        ctrl._sync_risk_state()
+        ctrl._reconcile_stale_exposure()
+
+        if should_keep:
+            assert ctrl.total_exposure == D("42.5")
+            assert ctrl.current_exposure_per_coin["AAA-USD"] == D("42.5")
+            assert ctrl.active_coins["AAA-USD"] == "e1"
+        else:
+            assert ctrl.total_exposure == D("0")
+            assert "AAA-USD" not in ctrl.current_exposure_per_coin
+            assert "AAA-USD" not in ctrl.active_coins
+
     def test_absent_executor_with_open_buy_order_keeps_everything(self):
         ctrl = make_controller()
         self._track(ctrl, amount="42.5")
