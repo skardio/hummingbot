@@ -4145,7 +4145,7 @@ class MultiCoinGridController(ControllerBase):
         pool_candidates = current + list(getattr(self, '_monitoring_candidates', []))
         await self._prepare_monitoring_candidates(pool_candidates)
         new_monitored = self._bounded_monitored_coins(pool_candidates)
-        if list(self.monitored_coins) != current:
+        if not self._monitored_pool_unchanged(current):
             return  # another pool update ran while candidates were classified
         removed = [pair for pair in current if pair not in new_monitored]
         added = [pair for pair in new_monitored if pair not in current]
@@ -4166,6 +4166,49 @@ class MultiCoinGridController(ControllerBase):
             "[MONITORING] replaced %s unsupported pairs %s with %s",
             len(removed), removed[:5], added[:5],
         )
+
+    @staticmethod
+    def _pool_membership_snapshot(pairs) -> tuple:
+        return tuple(pairs)
+
+    def _monitored_pool_unchanged(self, snapshot) -> bool:
+        return tuple(self.monitored_coins) == self._pool_membership_snapshot(snapshot)
+
+    def _apply_monitored_pool(
+        self,
+        expected,
+        desired,
+        now: float,
+    ) -> bool:
+        """Atomically apply a pool result if no concurrent update superseded it."""
+        if not self._monitored_pool_unchanged(expected):
+            self.logger().debug(
+                "[MONITORING] stale pool result discarded expected=%s actual=%s",
+                list(expected),
+                self.monitored_coins,
+            )
+            return False
+
+        old = list(self.monitored_coins)
+        new = list(desired)
+        removed = [pair for pair in old if pair not in new]
+        added = [pair for pair in new if pair not in old]
+        self.monitored_coins = new
+        join_times = getattr(self, "_pool_join_time", None)
+        performance = getattr(self, "coin_performance", None)
+        for pair in removed:
+            if performance is not None:
+                performance.pop(pair, None)
+            if join_times is not None:
+                join_times.pop(pair, None)
+            self._unsubscribe_from_orderbook(pair)
+        for pair in added:
+            if performance is not None:
+                performance[pair] = 0
+            if join_times is not None:
+                join_times[pair] = now
+            self._subscribe_to_orderbook(pair)
+        return True
 
     def _monitoring_route_counts(self, candidates) -> Dict[str, int]:
         source = self._live_bitget_order_book_source() if hasattr(self, "_live_bitget_order_book_source") else None
@@ -4296,6 +4339,8 @@ class MultiCoinGridController(ControllerBase):
                 if coin not in self._pool_join_time:
                     self._pool_join_time[coin] = now
 
+            expected_monitored = list(self.monitored_coins)
+
             # Determine which current coins should be kept (cooldown / active protection)
             kept_coins = []
             for coin in self.monitored_coins:
@@ -4320,7 +4365,9 @@ class MultiCoinGridController(ControllerBase):
             )
 
             # Check if list changed
-            old_set = set(self.monitored_coins)
+            if not self._apply_monitored_pool(expected_monitored, new_monitored, now):
+                return
+            old_set = set(expected_monitored)
             new_set = set(new_monitored)
 
             added = new_set - old_set
@@ -4334,16 +4381,6 @@ class MultiCoinGridController(ControllerBase):
                     self.logger().info(f"➖ Removed: {sorted(removed)}")
                 if added:
                     self.logger().info(f"➕ Added: {sorted(added)}")
-
-                # Update the list
-                self.monitored_coins = new_monitored
-
-                # Update join times: add for new, remove for gone
-                for coin in added:
-                    self._pool_join_time[coin] = now
-                for coin in removed:
-                    self._pool_join_time.pop(coin, None)
-                    self._unsubscribe_from_orderbook(coin)
 
                 # Log new list with volumes
                 self.logger().info(f"📊 NEW MONITORED COINS ({len(new_monitored)}):")
@@ -4390,13 +4427,13 @@ class MultiCoinGridController(ControllerBase):
         cooldown = getattr(self.config, 'pool_membership_cooldown_seconds', 0)
 
         # Get coins with active executors (NEVER rotate these out)
-        active_executor_coins = set(self.active_coins.keys())
+        protected_coins = set(self._bounded_monitored_coins([]))
 
         # Find coins to replace (no trades for rotation_threshold updates)
         # Respect cooldown: skip coins that joined recently
         coins_to_replace = []
         for coin in self.monitored_coins:
-            if coin in active_executor_coins:
+            if coin in protected_coins:
                 continue  # Never rotate out a coin with an active grid
             if self.coin_performance.get(coin, 0) < self.rotation_threshold:
                 continue
@@ -4473,40 +4510,40 @@ class MultiCoinGridController(ControllerBase):
             and pair not in set(current)
         ]
 
+        protected = set(self._bounded_monitored_coins([]))
+        invalid_current = [
+            pair for pair in current
+            if pair not in protected
+            and not self._optional_monitoring_pair_allowed(pair, set(blacklist))
+        ]
+        eligible_current = [
+            pair for pair in current
+            if pair in set(coins_to_replace)
+            and pair not in protected
+            and pair not in invalid_current
+        ]
+        replacement_plan = {}
+        for pair in invalid_current + eligible_current:
+            if not replacement_pairs_ranked:
+                break
+            replacement_plan[pair] = replacement_pairs_ranked.pop(0)
+
         retained = []
-        replacement_iter = iter(replacement_pairs_ranked)
         for pair in current:
-            pair_is_eligible = pair in set(coins_to_replace)
-            pair_is_supported = self._optional_monitoring_pair_allowed(pair, set(blacklist))
-            if not pair_is_eligible:
-                retained.append(pair)
-            elif not pair_is_supported:
-                replacement = next(replacement_iter, None)
-                if replacement is not None:
-                    retained.append(replacement)
+            if pair in replacement_plan:
+                retained.append(replacement_plan[pair])
+            elif pair in invalid_current:
+                continue
             else:
-                replacement = next(replacement_iter, None)
-                retained.append(replacement if replacement is not None else pair)
+                retained.append(pair)
         new_monitored = self._bounded_monitored_coins(retained)
-        new_pairs = set(new_monitored) - set(current)
-        dropped_pairs = set(current) - set(new_monitored)
+        if not self._apply_monitored_pool(current, new_monitored, now):
+            return
         replacement_pairs = [
             (old, new, self.pair_volumes.get(new, 0))
-            for old, new in zip(
-                [pair for pair in current if pair in dropped_pairs],
-                list(dict.fromkeys(pair for pair in new_monitored if pair in new_pairs)),
-            )
+            for old, new in replacement_plan.items()
+            if old in current and new in new_monitored
         ]
-
-        self.monitored_coins = new_monitored
-        for new_coin in new_pairs:
-            self.coin_performance[new_coin] = 0
-            self._pool_join_time[new_coin] = now
-            self._subscribe_to_orderbook(new_coin)
-        for old_coin in dropped_pairs:
-            self.coin_performance.pop(old_coin, None)
-            self._pool_join_time.pop(old_coin, None)
-            self._unsubscribe_from_orderbook(old_coin)
 
         if replacement_pairs:
             self.logger().info(f"🔄 Rotated {len(replacement_pairs)} underperforming coins (volume-based selection):")
@@ -9217,7 +9254,7 @@ class MultiCoinGridController(ControllerBase):
                     self.config.max_coins_to_monitor
                 )
 
-                current_monitored = set(self.monitored_coins)
+                expected_monitored = list(self.monitored_coins)
                 ranked_pairs = sorted(
                     active_pairs,
                     key=lambda pair: (
@@ -9237,8 +9274,8 @@ class MultiCoinGridController(ControllerBase):
                 pool_candidates = cooling_pairs + ranked_pairs + self.monitored_coins + self._monitoring_candidates
                 await self._prepare_monitoring_candidates(pool_candidates)
                 new_monitored = self._bounded_monitored_coins(pool_candidates)
-                new_pairs = set(new_monitored) - current_monitored
-                dropped_pairs = current_monitored - set(new_monitored)
+                new_pairs = set(new_monitored) - set(expected_monitored)
+                dropped_pairs = set(expected_monitored) - set(new_monitored)
 
                 if new_pairs or dropped_pairs:
                     self.logger().info(
@@ -9247,16 +9284,8 @@ class MultiCoinGridController(ControllerBase):
                         f"Dropped: {list(dropped_pairs)[:5]}"
                     )
 
-                self.monitored_coins = new_monitored
-                if not hasattr(self, '_pool_join_time'):
-                    self._pool_join_time = {}
-                for pair in new_monitored:
-                    self._pool_join_time.setdefault(pair, now)
-                for pair in new_pairs:
-                    self._pool_join_time[pair] = now
-                for pair in dropped_pairs:
-                    self._pool_join_time.pop(pair, None)
-                    self._unsubscribe_from_orderbook(pair)
+                if not self._apply_monitored_pool(expected_monitored, new_monitored, now):
+                    return
                 self._log_monitoring_selection(
                     method="dynamic_pair_manager",
                     available=len(self.dynamic_pair_manager.all_pairs),

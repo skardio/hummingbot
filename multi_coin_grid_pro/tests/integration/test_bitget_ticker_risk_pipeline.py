@@ -1,5 +1,6 @@
 """Synthetic Bitget ticker-to-risk pipeline; no exchange or operational files."""
 
+import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -341,6 +342,160 @@ async def test_rotation_drops_invalid_current_route_without_replacement():
 
     assert controller.monitored_coins == ["VALID-USDT"]
     controller._unsubscribe_from_orderbook.assert_called_once_with("INVALID-USDT")
+
+
+@pytest.mark.asyncio
+async def test_rotation_discards_stale_result_after_concurrent_pool_update():
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 30
+    controller.config.min_24h_volume_usdt = 1_000_000
+    controller.config.min_24h_volume_eur = Decimal("1_000_000")
+    controller.config.pool_membership_cooldown_seconds = 0
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.rotation_threshold = 1
+    original = [f"O{i:02d}-USDT" for i in range(17)]
+    controller.monitored_coins = original.copy()
+    controller.coin_performance = {pair: 2 for pair in original}
+    controller._pool_join_time = {pair: 0 for pair in original}
+    controller.all_available_pairs = ["NEW-USDT"]
+    controller.pair_volumes = {"NEW-USDT": 10_000_000}
+    controller.pair_spreads = {"NEW-USDT": 0.001}
+    controller._monitoring_market_supported = lambda _pair: True
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def wait_for_probe(_candidates):
+        started.set()
+        await resume.wait()
+
+    controller._prepare_monitoring_candidates = AsyncMock(side_effect=wait_for_probe)
+    controller._log_monitoring_selection = MagicMock()
+
+    task = asyncio.create_task(controller._rotate_underperforming_coins())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    controller.monitored_coins.append("DPM18-USDT")
+    controller.coin_performance["DPM18-USDT"] = 0
+    controller._pool_join_time["DPM18-USDT"] = 123.0
+    resume.set()
+    await task
+
+    assert controller.monitored_coins == original + ["DPM18-USDT"]
+    assert controller._pool_join_time["DPM18-USDT"] == 123.0
+    assert controller.coin_performance["DPM18-USDT"] == 0
+    controller._subscribe_to_orderbook.assert_not_called()
+    controller._unsubscribe_from_orderbook.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_refresh_discards_stale_result_after_concurrent_pool_update():
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 30
+    controller.config.min_24h_volume_usdt = 0
+    controller.config.min_24h_volume_eur = Decimal("0")
+    controller.config.pool_membership_cooldown_seconds = 0
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.monitored_coins = ["A-USDT"]
+    controller.coin_performance = {"A-USDT": 0}
+    controller._pool_join_time = {"A-USDT": 0}
+    controller._monitoring_market_supported = lambda _pair: True
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def wait_for_probe(_candidates):
+        started.set()
+        await resume.wait()
+
+    controller._prepare_monitoring_candidates = AsyncMock(side_effect=wait_for_probe)
+    controller._update_monitored_coins_from_pool = (
+        MultiCoinGridController._update_monitored_coins_from_pool.__get__(controller)
+    )
+    task = asyncio.create_task(controller._update_monitored_coins_from_pool(
+        {"A-USDT": 1, "B-USDT": 2},
+        {"A-USDT": 0.001, "B-USDT": 0.001},
+    ))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    controller.monitored_coins.append("C-USDT")
+    controller.coin_performance["C-USDT"] = 0
+    controller._pool_join_time["C-USDT"] = 321.0
+    resume.set()
+    await task
+
+    assert controller.monitored_coins == ["A-USDT", "C-USDT"]
+    assert "B-USDT" not in controller._pool_join_time
+
+
+@pytest.mark.asyncio
+async def test_rotation_replacements_do_not_consume_protected_or_cooldown_slots():
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 30
+    controller.config.min_24h_volume_usdt = 1_000_000
+    controller.config.min_24h_volume_eur = Decimal("1_000_000")
+    controller.config.pool_membership_cooldown_seconds = 1800
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.rotation_threshold = 1
+    existing = [f"E{i:02d}-USDT" for i in range(30)]
+    controller.monitored_coins = existing.copy()
+    controller.coin_performance = {pair: 2 for pair in existing}
+    now = 10_000.0
+    controller.market_data_provider.time = lambda: now
+    controller._pool_join_time = {
+        pair: now if pair in {existing[2], existing[3]} else now - 3600
+        for pair in existing
+    }
+    controller.active_coins = {existing[0]: "exec-0"}
+    controller.current_exposure_per_coin = {existing[1]: Decimal("5")}
+    replacements = ["N0-USDT", "N1-USDT"]
+    controller.all_available_pairs = replacements
+    controller.pair_volumes = {pair: 10_000_000 for pair in replacements}
+    controller.pair_spreads = {pair: 0.001 for pair in replacements}
+    controller._monitoring_market_supported = lambda _pair: True
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    controller._prepare_monitoring_candidates = AsyncMock()
+    controller._log_monitoring_selection = MagicMock()
+    controller.executors_info = [
+        SimpleNamespace(id="exec-0", trading_pair=existing[0], is_done=False)
+    ]
+
+    with patch("time.time", return_value=now):
+        await controller._rotate_underperforming_coins()
+
+    assert set(existing[:4]) <= set(controller.monitored_coins)
+    assert set(replacements) <= set(controller.monitored_coins)
+    assert len(controller.monitored_coins) == 30
+
+
+@pytest.mark.asyncio
+async def test_rotation_prioritizes_invalid_current_pair_before_valid_underperformer():
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 17
+    controller.config.min_24h_volume_usdt = 1_000_000
+    controller.config.min_24h_volume_eur = Decimal("1_000_000")
+    controller.config.pool_membership_cooldown_seconds = 0
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.rotation_threshold = 1
+    valid = [f"V{i:02d}-USDT" for i in range(16)]
+    invalid = "INVALID-USDT"
+    controller.monitored_coins = valid + [invalid]
+    controller.coin_performance = {pair: 2 for pair in controller.monitored_coins}
+    controller._pool_join_time = {pair: 0 for pair in controller.monitored_coins}
+    controller.all_available_pairs = ["REPLACEMENT-USDT"]
+    controller.pair_volumes = {"REPLACEMENT-USDT": 10_000_000}
+    controller.pair_spreads = {"REPLACEMENT-USDT": 0.001}
+    controller._monitoring_market_supported = lambda pair: pair != invalid
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    controller._prepare_monitoring_candidates = AsyncMock()
+    controller._log_monitoring_selection = MagicMock()
+
+    await controller._rotate_underperforming_coins()
+
+    assert controller.monitored_coins == valid + ["REPLACEMENT-USDT"]
+    controller._unsubscribe_from_orderbook.assert_called_once_with(invalid)
 
 
 @pytest.mark.asyncio
