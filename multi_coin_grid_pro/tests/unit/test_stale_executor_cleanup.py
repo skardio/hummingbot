@@ -123,34 +123,27 @@ class TestStaleExecutorCleanup:
         # Assert
         assert controller._stale_executor_counts[stale_key] == 1
 
-    def test_stale_executor_cleanup_after_threshold(self, controller):
-        """Test that stale executor reference is cleaned up after 10 checks"""
-        # Setup
+    def test_stale_executor_preserves_ownership_after_threshold(self, controller):
+        """Temporary absence must not release budget or ownership without terminal evidence."""
         executor_id = "AR6uPcLE49NMnv5tZyhfVjUexEkHzZtm1Bfjo2oL24Wf"
         trading_pair = "SONIC-USDT"
         controller.active_coins = {trading_pair: executor_id}
         controller.entry_prices = {trading_pair: Decimal("0.048")}
         controller._executor_creation_timestamps = {executor_id: time.time() - 86400}
+        controller.budget_allocator = MagicMock()
+        controller.bucket_tracker = MagicMock()
 
         stale_key = f"{trading_pair}_{executor_id}"
-        controller._stale_executor_counts = {stale_key: 10}  # At threshold
+        controller._stale_executor_counts = {stale_key: 9}
 
-        # Simulate cleanup logic
-        if controller._stale_executor_counts[stale_key] >= 10:
-            # Cleanup
-            if trading_pair in controller.active_coins:
-                del controller.active_coins[trading_pair]
-            if trading_pair in controller.entry_prices:
-                del controller.entry_prices[trading_pair]
-            if executor_id in controller._executor_creation_timestamps:
-                del controller._executor_creation_timestamps[executor_id]
-            del controller._stale_executor_counts[stale_key]
+        controller._check_professional_exit_signals()
 
-        # Assert: All references cleaned up
-        assert trading_pair not in controller.active_coins
-        assert trading_pair not in controller.entry_prices
-        assert executor_id not in controller._executor_creation_timestamps
-        assert stale_key not in controller._stale_executor_counts
+        assert controller.active_coins[trading_pair] == executor_id
+        assert controller.entry_prices[trading_pair] == Decimal("0.048")
+        assert executor_id in controller._executor_creation_timestamps
+        assert controller._stale_executor_counts[stale_key] == 10
+        controller.budget_allocator.release.assert_not_called()
+        controller.bucket_tracker.clear_coin.assert_not_called()
 
     def test_stale_executor_counter_resets_when_executor_found(self, controller):
         """Test that stale counter resets when executor becomes available again"""

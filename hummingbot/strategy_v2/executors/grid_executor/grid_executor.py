@@ -816,6 +816,10 @@ class GridExecutor(ExecutorBase):
             # Calculate optimal number of levels
             max_levels_by_step = int(grid_range / min_step_size)
             n_levels = min(max_possible_levels, max_levels_by_step)
+            custom = config.custom_info if isinstance(config.custom_info, dict) else {}
+            planned_levels = custom.get("planned_grid_levels")
+            if type(planned_levels) is int and planned_levels >= 1:
+                n_levels = min(n_levels, planned_levels)
             # Calculate quote amount per level ensuring it meets minimum after quantization
             base_amount_per_level = max(
                 min_base_amount,

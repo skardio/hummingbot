@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from multi_coin_grid_pro.controllers.multi_coin_grid_config import MultiCoinGridConfig
 
@@ -32,8 +32,8 @@ class SpotGridBitgetConfig(MultiCoinGridConfig):
     )
 
     # Bitget-specific volume and fee settings
-    min_24h_volume_usdt: Decimal = Field(
-        default=Decimal("1000000"),
+    min_24h_volume_usdt: Optional[Decimal] = Field(
+        default=None,
         description="Minimum 24h volume in USDT for pair selection"
     )
 
@@ -70,6 +70,25 @@ class SpotGridBitgetConfig(MultiCoinGridConfig):
     decision_telemetry_enabled: bool = Field(default=True)
     decision_telemetry_queue_size: int = Field(default=1000, ge=10, le=100000)
     decision_telemetry_retention_days: int = Field(default=90, ge=1, le=3650)
+
+    @model_validator(mode="after")
+    def synchronize_quote_volume_threshold(self):
+        """Bitget has one quote-volume policy, regardless of legacy field name."""
+        fields = self.model_fields_set
+        base_was_set = bool({"min_24h_volume_eur", "min_24h_volume_quote"} & fields)
+        usdt_was_set = "min_24h_volume_usdt" in fields
+        if not base_was_set and not usdt_was_set:
+            self.min_24h_volume_eur = Decimal("2000000")
+            self.min_24h_volume_usdt = Decimal("2000000")
+        elif usdt_was_set and not base_was_set:
+            self.min_24h_volume_eur = self.min_24h_volume_usdt
+        elif base_was_set and not usdt_was_set:
+            self.min_24h_volume_usdt = self.min_24h_volume_eur
+        elif self.min_24h_volume_usdt != self.min_24h_volume_eur:
+            raise ValueError(
+                "min_24h_volume_usdt must equal min_24h_volume_quote/min_24h_volume_eur"
+            )
+        return self
 
     @field_validator("buy_cap_activation_timestamp_utc")
     @classmethod

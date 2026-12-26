@@ -34,6 +34,39 @@ def test_bitget_recovery_sampling_starts_after_first_completed_buy():
     assert defaults.adaptive_buy_shadow_mode is False
 
 
+def test_bitget_quote_volume_uses_one_effective_threshold():
+    config = SpotGridBitgetConfig(**SpotGridBitgetConfigManager().load_config())
+
+    assert config.min_24h_volume_eur == Decimal("2000000")
+    assert config.min_24h_volume_usdt == Decimal("2000000")
+
+    defaults = SpotGridBitgetConfig(min_24h_volume_quote=Decimal("750000"))
+    assert defaults.min_24h_volume_eur == defaults.min_24h_volume_usdt == Decimal("750000")
+    usdt_only = SpotGridBitgetConfig(min_24h_volume_usdt=Decimal("3000000"))
+    assert usdt_only.min_24h_volume_eur == usdt_only.min_24h_volume_usdt == Decimal("3000000")
+    schema_defaults = SpotGridBitgetConfig()
+    assert schema_defaults.min_24h_volume_eur == schema_defaults.min_24h_volume_usdt == Decimal("2000000")
+
+
+def test_bitget_conflicting_volume_fields_fail_fast():
+    with pytest.raises(ValueError, match="must equal"):
+        SpotGridBitgetConfig(
+            min_24h_volume_quote=Decimal("2000000"),
+            min_24h_volume_usdt=Decimal("1000000"),
+        )
+
+
+def test_other_exchange_volume_semantics_are_not_rebased():
+    controller = MultiCoinGridController.__new__(MultiCoinGridController)
+    controller.config = SimpleNamespace(
+        connector_name="okx",
+        quote_asset="USDC",
+        min_24h_volume_eur=Decimal("2000000"),
+        min_24h_volume_usdt=Decimal("1000000"),
+    )
+    assert controller._minimum_quote_volume() == Decimal("1000000")
+
+
 def test_cap_and_shadow_settings_participate_in_config_hash():
     base = SpotGridBitgetConfig(max_executed_buy_orders_per_executor=2)
     cap4 = base.model_copy(update={"max_executed_buy_orders_per_executor": 4})
@@ -810,7 +843,10 @@ async def run_bitget_discovery_cycle(controller, ranked_pairs, tickers=None, kee
         controller.monitored_coins = []
     controller.all_available_pairs = []
     controller.config.quote_asset = "USDT"
-    controller.config.min_24h_volume_usdt = 0
+    controller.config = controller.config.model_copy(update={
+        "min_24h_volume_eur": Decimal("0"),
+        "min_24h_volume_usdt": Decimal("0"),
+    })
     controller.config.manual_trading_pairs = None
     controller.connector.trading_pair_symbol_map_ready = lambda: True
     controller.connector.trading_pair_symbol_map = AsyncMock(

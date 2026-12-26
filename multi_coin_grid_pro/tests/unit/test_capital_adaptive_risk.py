@@ -1,4 +1,5 @@
 """Capital-adaptive risk (Bitget/Kraken at 160/300/1000/5000): live reference, limits, sizing, flows, buckets, restart."""
+import inspect
 from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -469,7 +470,8 @@ class TestSelectionOnlyPicksFundableCoins:
         # SmartEntry, MTF-protection and MTF-downtrend fallbacks share the full entry validation
         assert source.count("self._select_entry_fallback(") == 3
         assert "_fb_coin" not in source
-        assert source.count("self._release_capital_skipped_monitoring(best_coin)") == 2
+        assert source.count("self._calculate_entry_notional(") == 2
+        assert source.count("self._finalize_entry_notional(") == 2
 
 
 class TestEntryFallbackUsesFullValidation:
@@ -655,3 +657,256 @@ class TestWhyNoTradeReport:
         assert "Total intents evaluated: 2" in lines
         assert "Approved: 0 (0.0%)" in lines
         assert any("INSUFFICIENT_RISK_BUDGET: 2" in line and "[RISK]" in line for line in lines)
+
+
+class TestEntrySizingConsistency:
+    @staticmethod
+    def _ctrl(equity=D("400"), regime="CHOP"):
+        ctrl = ready(bitget_config, "USDT", equity)
+        ctrl._last_detected_regime = regime
+        ctrl.time_based_filter = None
+        ctrl.liquidity_aware_sizer = None
+        ctrl._calculate_volatility_adjusted_position_size = Mock(
+            side_effect=lambda symbol, base: base
+        )
+        ctrl.risk_manager.is_coin_disabled_today = Mock(return_value=False)
+        ctrl.risk_manager.is_coin_halved_today = Mock(return_value=False)
+        ctrl._score_entry_quality = Mock(return_value=65)
+        return ctrl
+
+    @staticmethod
+    def _allocation(ctrl, available, regime):
+        return ctrl.dynamic_slot_manager.calculate_optimal_allocation(
+            available_balance=available,
+            min_order_amount=D(str(ctrl.config.min_order_amount_quote)),
+            preferred_grids=ctrl.config.num_grids,
+            max_coins=ctrl.max_simultaneous_coins,
+            current_regime=regime,
+        )
+
+    @pytest.mark.parametrize(
+        "score,expected_multiplier",
+        [(45, D("0.375")), (65, D("0.5")), (85, D("0.625"))],
+    )
+    def test_half_size_today_is_applied_exactly_once(self, score, expected_multiplier):
+        ctrl = self._ctrl()
+        allocation = self._allocation(ctrl, D("400"), "CHOP")
+        ctrl.risk_manager.is_coin_halved_today.return_value = True
+        ctrl._score_entry_quality.return_value = score
+
+        size = ctrl._calculate_entry_notional("DOT-USDT", allocation, D("400"))
+
+        assert size == min(
+            allocation.capital_per_coin * Decimal(str(expected_multiplier)),
+            D("400") * D("0.90") / D("3"),
+        )
+
+    @pytest.mark.parametrize("regime", ["BULL", "CHOP"])
+    def test_final_parallel_cap_is_after_all_multipliers(self, regime):
+        ctrl = self._ctrl(regime=regime)
+        allocation = self._allocation(ctrl, D("400"), regime)
+        ctrl._score_entry_quality.return_value = 85
+
+        size = ctrl._calculate_entry_notional("DOT-USDT", allocation, D("400"))
+
+        assert size == D("120")
+
+    def test_bear_light_reduction_remains_independent_from_daily_half(self):
+        ctrl = self._ctrl(regime="BEAR")
+        allocation = self._allocation(ctrl, D("1000"), "BEAR")
+        ctrl.risk_manager.is_coin_halved_today.return_value = True
+        ctrl._score_entry_quality.return_value = 65
+
+        size = ctrl._calculate_entry_notional("DOT-USDT", allocation, D("1000"))
+
+        assert size == allocation.capital_per_coin * D("0.5") * D("0.5")
+
+    def test_primary_and_additional_routes_share_sizing_and_final_risk_checks(self):
+        source = inspect.getsource(MultiCoinGridController.determine_executor_actions)
+        assert source.count("self._calculate_entry_notional(") == 2
+        assert source.count("self._finalize_entry_notional(") == 2
+        assert "quality_size_multiplier(self._quality_score, halved=" not in source
+
+    def test_final_budget_check_uses_exact_post_multiplier_size(self):
+        ctrl = self._ctrl()
+        ctrl._professional_risk_allows = Mock(return_value=True)
+        ctrl.session_edge_detector.should_avoid_session = Mock(return_value=False)
+        ctrl.entry_gateway.can_enter = Mock(
+            return_value=SimpleNamespace(allowed=True, reason="ok")
+        )
+        ctrl.bucket_tracker.can_add = Mock(return_value=(True, "ok"))
+        ctrl._slot_fits_risk_budget = Mock(return_value=(True, D("90")))
+        ctrl.budget_allocator.check_budget = Mock(
+            return_value=SimpleNamespace(is_allowed=True, reason="ok")
+        )
+
+        result = ctrl._finalize_entry_notional("DOT-USDT", D("95"), D("400"))
+
+        assert result == D("90")
+        assert ctrl.entry_gateway.can_enter.call_args.kwargs["requested_notional"] == D("90")
+        ctrl.bucket_tracker.can_add.assert_called_once_with("DOT-USDT", 90.0, metrics=None)
+        assert ctrl.budget_allocator.check_budget.call_args.kwargs["required_quote"] == D("90")
+
+    def test_bucket_check_runs_on_clamped_viable_size(self):
+        ctrl = self._ctrl()
+        ctrl._professional_risk_allows = Mock(return_value=True)
+        ctrl.session_edge_detector.should_avoid_session = Mock(return_value=False)
+        ctrl.entry_gateway.can_enter = Mock(
+            return_value=SimpleNamespace(allowed=True, reason="ok")
+        )
+        ctrl._slot_fits_risk_budget = Mock(return_value=(True, D("90")))
+        ctrl.bucket_tracker.can_add = Mock(
+            side_effect=lambda symbol, amount, metrics: (amount <= 90, "ok")
+        )
+        ctrl.budget_allocator.check_budget = Mock(
+            return_value=SimpleNamespace(is_allowed=True, reason="ok")
+        )
+
+        assert ctrl._finalize_entry_notional("DOT-USDT", D("95"), D("400")) == D("90")
+        ctrl.bucket_tracker.can_add.assert_called_once_with("DOT-USDT", 90.0, metrics=None)
+
+    def test_risk_or_bucket_failure_blocks_entry(self):
+        ctrl = self._ctrl()
+        ctrl._professional_risk_allows = Mock(return_value=True)
+        ctrl.session_edge_detector.should_avoid_session = Mock(return_value=False)
+        ctrl.entry_gateway.can_enter = Mock(
+            return_value=SimpleNamespace(allowed=True, reason="ok")
+        )
+        ctrl.bucket_tracker.can_add = Mock(side_effect=RuntimeError("metric failure"))
+
+        assert ctrl._finalize_entry_notional("DOT-USDT", D("50"), D("400")) is None
+
+
+class TestBucketReservationLifecycle:
+    @staticmethod
+    def _ctrl(equity=D("1000")):
+        ctrl = ready(bitget_config, "USDT", equity)
+        ctrl.entry_price_store = None
+        return ctrl
+
+    @staticmethod
+    def _action(symbol="DOT-USDT", notional=D("40")):
+        return SimpleNamespace(executor_config=SimpleNamespace(
+            id="exec-1",
+            total_amount_quote=notional,
+            trading_pair=symbol,
+            custom_info={"controller_entry_price": "100"},
+        ))
+
+    def test_unrestored_active_unknown_blocks_capacity_until_metrics_arrive(self):
+        ctrl = self._ctrl()
+        ctrl.executors_info = [SimpleNamespace(
+            is_active=True,
+            config=SimpleNamespace(trading_pair="NEW-USDT", total_amount_quote=D("80")),
+        )]
+        ctrl.pair_volumes = {}
+        ctrl.pair_spreads = {}
+
+        ctrl._restore_bucket_tracker_state()
+
+        assert ctrl._unrestored_bucket_reservations == {"NEW-USDT": D("80")}
+        assert ctrl._risk_budget_admits_slot("DOT-USDT") is False
+
+        ctrl.pair_volumes["NEW-USDT"] = 2_000_000
+        ctrl.pair_spreads["NEW-USDT"] = 0.001
+        ctrl._retry_unrestored_bucket_reservations()
+        assert ctrl._unrestored_bucket_reservations == {}
+        assert ctrl.bucket_tracker.get_coin_total("NEW-USDT") == pytest.approx(80.0)
+
+    def test_restart_restores_active_budget_exposure_and_risk_state(self):
+        ctrl = self._ctrl()
+        executor = SimpleNamespace(
+            id="exec-existing",
+            is_active=True,
+            config=SimpleNamespace(
+                trading_pair="DOT-USDT",
+                total_amount_quote=D("120"),
+                max_open_orders=7,
+                timestamp=1000.0,
+            ),
+        )
+        ctrl.executors_info = [executor]
+        ctrl.pair_volumes["DOT-USDT"] = 50_000_000
+        ctrl.pair_spreads["DOT-USDT"] = 0.001
+        ctrl.budget_allocator.reserve = Mock(return_value=True)
+        ctrl.risk_manager.register_open_trade = Mock()
+
+        ctrl._restore_bucket_tracker_state()
+
+        assert ctrl.active_coins["DOT-USDT"] == "exec-existing"
+        assert ctrl.current_exposure_per_coin["DOT-USDT"] == D("120")
+        assert ctrl.total_exposure == D("120")
+        ctrl.budget_allocator.reserve.assert_called_once()
+        ctrl.risk_manager.register_open_trade.assert_called_once()
+        assert ctrl.bucket_tracker.get_coin_total("DOT-USDT") == pytest.approx(120.0)
+
+    def test_bucket_restore_registration_failure_is_rolled_back(self):
+        ctrl = self._ctrl()
+        action = self._action()
+        ctrl.bucket_tracker.set_pending = Mock(side_effect=RuntimeError("metrics unavailable"))
+        ctrl.budget_allocator.reserve = Mock(return_value=True)
+        ctrl.budget_allocator.release = Mock(return_value=D("40"))
+
+        assert ctrl._register_grid_reservations("DOT-USDT", action, 1000.0) is False
+        ctrl.budget_allocator.reserve.assert_called_once()
+        ctrl.budget_allocator.release.assert_called_once_with("exec-1")
+        assert "DOT-USDT" not in ctrl.active_coins
+        assert ctrl.active_executor_id is None
+        assert "DOT-USDT" not in ctrl.entry_prices
+
+    def test_risk_registration_failure_rolls_back_other_reservations(self):
+        ctrl = self._ctrl()
+        action = self._action()
+        ctrl.pair_volumes["DOT-USDT"] = 50_000_000
+        ctrl.pair_spreads["DOT-USDT"] = 0.001
+        ctrl.budget_allocator.reserve = Mock(return_value=True)
+        ctrl.budget_allocator.release = Mock()
+        ctrl.risk_manager.register_open_trade = Mock(side_effect=RuntimeError("risk store"))
+        ctrl.bucket_tracker.clear_coin = Mock()
+
+        assert ctrl._register_grid_reservations("DOT-USDT", action, 1000.0) is False
+        ctrl.budget_allocator.release.assert_called_once_with("exec-1")
+        ctrl.bucket_tracker.clear_coin.assert_called_once_with("DOT-USDT")
+        assert ctrl.current_exposure_per_coin.get("DOT-USDT", D("0")) == D("0")
+
+    def test_grid_reservation_is_committed_before_action_and_not_duplicated(self):
+        ctrl = self._ctrl()
+        action = self._action()
+        ctrl.pair_volumes["DOT-USDT"] = 50_000_000
+        ctrl.pair_spreads["DOT-USDT"] = 0.001
+        ctrl.budget_allocator.reserve = Mock(return_value=True)
+
+        assert ctrl._register_grid_reservations("DOT-USDT", action, 1000.0) is True
+        assert ctrl.active_coins["DOT-USDT"] == "exec-1"
+        assert ctrl.current_exposure_per_coin["DOT-USDT"] == D("40")
+        assert ctrl.bucket_tracker.get_coin_total("DOT-USDT") == pytest.approx(40.0)
+        ctrl.bucket_tracker.can_add("AVAX-USDT", 360.0)
+        assert ctrl.bucket_tracker.get_coin_total("DOT-USDT") == pytest.approx(40.0)
+
+    def test_additional_slot_does_not_replace_legacy_primary_reference(self):
+        ctrl = self._ctrl()
+        ctrl.active_executor_id = "primary"
+        ctrl.budget_allocator.reserve = Mock(return_value=True)
+        action = self._action()
+
+        assert ctrl._register_grid_reservations(
+            "DOT-USDT", action, 1000.0, primary=False
+        ) is True
+        assert ctrl.active_executor_id == "primary"
+
+    def test_grid_action_builder_has_no_controller_state_side_effects(self):
+        source = inspect.getsource(MultiCoinGridController._create_grid_action)
+        assert "self.active_executor_id =" not in source
+        assert "self.entry_prices[symbol] =" not in source
+        assert "self._executor_creation_timestamps[" not in source
+
+    def test_close_releases_unrestored_block_and_capacity(self):
+        ctrl = self._ctrl()
+        ctrl._unrestored_bucket_reservations = {"NEW-USDT": D("80")}
+
+        ctrl._clear_position_tracking_after_confirmed_close(
+            "NEW-USDT", "exec-unknown", reason="confirmed_close"
+        )
+
+        assert ctrl._unrestored_bucket_reservations == {}
+        assert ctrl._risk_budget_admits_slot("DOT-USDT") is True

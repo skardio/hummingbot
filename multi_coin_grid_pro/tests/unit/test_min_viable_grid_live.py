@@ -18,6 +18,7 @@ from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecut
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import TripleBarrierConfig
 from multi_coin_grid_pro.execution.dynamic_slot_manager import MIN_VIABLE_LEVELS
+from multi_coin_grid_pro.logic.bitget_depth import capped_quote
 from multi_coin_grid_pro.spot_bitget.config_schema import SpotGridBitgetConfig
 from multi_coin_grid_pro.spot_bitget.controller import SpotGridBitgetController
 from multi_coin_grid_pro.tests.unit.test_capital_adaptive_risk import bitget_config, ready
@@ -69,6 +70,34 @@ def test_fifteen_usdt_is_a_single_order_at_mid_price_not_a_grid():
     _, levels = _executor("15")
     assert len(levels) == 1
     assert levels[0].price == MID
+
+
+def test_controller_planned_grid_levels_are_respected_by_quantization():
+    strategy = MagicMock(spec=ScriptStrategyBase)
+    type(strategy).market_info = PropertyMock(return_value=MagicMock())
+    type(strategy).current_timestamp = PropertyMock(return_value=1234567890)
+    connector = MagicMock(spec=ExchangePyBase)
+    type(connector).trading_rules = PropertyMock(return_value={"SOL-USDT": TradingRule(
+        trading_pair="SOL-USDT",
+        min_order_size=D("0.0001"),
+        min_notional_size=D("1"),
+        min_price_increment=D("0.01"),
+        min_base_amount_increment=D("0.0001"),
+    )})
+    strategy.connectors = {"bitget": connector}
+    config = GridExecutorConfig(
+        id="planned", timestamp=1, side=TradeType.BUY, connector_name="bitget",
+        trading_pair="SOL-USDT", start_price=D("100"), end_price=D("110"),
+        limit_price=D("95"), total_amount_quote=D("120"),
+        min_spread_between_orders=D("0.005"), min_order_amount_quote=MIN_ORDER,
+        max_open_orders=7, max_executed_open_orders=2,
+        triple_barrier_config=TripleBarrierConfig(take_profit=D("0.01"), stop_loss=D("0.05")),
+        custom_info={"planned_grid_levels": 7},
+    )
+    count, quote, _ = GridExecutor.level_sizing(config, connector.trading_rules["SOL-USDT"], MID)
+    assert count == 7
+    assert quote >= MIN_ORDER * D("1.05") - D("0.01")
+    assert capped_quote(count, quote, 2) < config.total_amount_quote
 
 
 def test_controller_minimum_produces_a_multi_level_grid_and_half_of_it_does_not():

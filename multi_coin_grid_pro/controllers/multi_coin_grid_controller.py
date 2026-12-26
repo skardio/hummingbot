@@ -750,7 +750,7 @@ class MultiCoinGridController(ControllerBase):
             cfg={
                 'blacklist': list(blacklist) if blacklist else [],
                 'core_universe': list(core_universe) if core_universe else [],
-                'min_24h_volume_eur': int(getattr(config, 'min_24h_volume_usdt', getattr(config, 'min_24h_volume_eur', 300000))),
+                'min_24h_volume_eur': int(self._minimum_quote_volume()),
                 'max_entry_spread_pct': float(getattr(config, 'max_entry_spread_pct', 0.5)),
                 'quote_asset': config.quote_asset,
                 'use_dynamic_pair_discovery': getattr(config, 'use_dynamic_pair_discovery', True),
@@ -952,6 +952,22 @@ class MultiCoinGridController(ControllerBase):
     def _balance_currency(self) -> str:
         """Return the configured balance currency, falling back to quote asset."""
         return getattr(self.config, "balance_currency", None) or self.config.quote_asset
+
+    def _minimum_quote_volume(self) -> Decimal:
+        """Return the connector's existing effective quote-volume threshold."""
+        connector = str(getattr(self.config, "connector_name", "")).removesuffix("_paper_trade")
+        if connector == "bitget" and str(getattr(self.config, "quote_asset", "")).upper() == "USDT":
+            if hasattr(self.config, "min_24h_volume_usdt"):
+                value = self.config.min_24h_volume_usdt
+                if value is None:
+                    raise ValueError("Bitget min_24h_volume_usdt is unresolved")
+                return Decimal(str(value))
+            return Decimal(str(self.config.min_24h_volume_eur))
+        return Decimal(str(getattr(
+            self.config,
+            "min_24h_volume_usdt",
+            self.config.min_24h_volume_eur,
+        )))
 
     def _get_quote_balances_for_allocation(self) -> Tuple[Decimal, Decimal, Decimal]:
         """
@@ -2005,7 +2021,7 @@ class MultiCoinGridController(ControllerBase):
             self.coin_discovery = CoinDiscovery(
                 connector=self.connector,
                 quote_asset=self.config.quote_asset,
-                min_24h_volume=self.config.min_24h_volume_eur,
+                min_24h_volume=self._minimum_quote_volume(),
                 max_coins=self.config.max_coins_to_monitor,
                 exclude_expensive=self.config.exclude_expensive_coins
             )
@@ -2026,7 +2042,7 @@ class MultiCoinGridController(ControllerBase):
                 connector=self.connector,
                 quote_asset=self.config.quote_asset,
                 max_active_pairs=getattr(self.config, 'max_coins_to_monitor', 25),
-                min_volume_24h=float(self.config.min_24h_volume_eur),
+                min_volume_24h=float(self._minimum_quote_volume()),
                 max_spread_pct=getattr(self.config, 'max_spread_pct', 0.5),
                 scan_interval_seconds=getattr(self.config, 'pair_scan_interval_seconds', 300),
                 blacklist=list(self.config.get_effective_blacklist(self.config.connector_name)),
@@ -2269,6 +2285,7 @@ class MultiCoinGridController(ControllerBase):
         """
         restored = 0
         skipped = 0
+        self._unrestored_bucket_reservations = {}
         for executor in self.executors_info:
             if not executor.is_active:
                 continue
@@ -2277,21 +2294,50 @@ class MultiCoinGridController(ControllerBase):
             notional = float(getattr(cfg, "total_amount_quote", 0) or 0)
             if not trading_pair or notional <= 0:
                 continue
+            executor_id = getattr(executor, "id", None) or getattr(executor, "config_id", None)
+            if not executor_id:
+                self.logger().warning("[BUCKET_RESTORE] %s active executor has no id", trading_pair)
+            else:
+                self.active_coins[trading_pair] = executor_id
+                self.budget_allocator.reserve(
+                    executor_id=executor_id,
+                    symbol=trading_pair,
+                    amount=Decimal(str(notional)),
+                    grid_levels=getattr(cfg, "max_open_orders", self.config.num_grids),
+                    timestamp=float(getattr(cfg, "timestamp", self.market_data_provider.time())),
+                )
+                self._executor_creation_timestamps[executor_id] = float(
+                    getattr(cfg, "timestamp", self.market_data_provider.time())
+                )
+            existing = self.current_exposure_per_coin.get(trading_pair, Decimal("0"))
+            planned = Decimal(str(notional))
+            if existing != planned:
+                self._update_exposure_tracking(trading_pair, planned - existing)
+            self.risk_manager.register_open_trade(
+                symbol=trading_pair,
+                notional=planned,
+                now=float(getattr(cfg, "timestamp", self.market_data_provider.time())),
+            )
             try:
-                self.bucket_tracker.set_pending(trading_pair, notional)
+                self.bucket_tracker.set_pending(
+                    trading_pair,
+                    notional,
+                    metrics=self._entry_market_metrics(trading_pair),
+                )
                 restored += 1
             except ValueError as exc:
-                # Non-manual coin without stored profile — needs metrics.
-                # Skip rather than crashing; log so the operator is aware.
+                self._unrestored_bucket_reservations[trading_pair] = Decimal(str(notional))
                 self.logger().warning(
                     f"⚠️  Item 9: Cannot restore bucket state for {trading_pair} "
                     f"(notional={notional:.2f}): {exc}. "
-                    f"Bucket cap will under-count until this executor closes."
+                    "New entries stay blocked until metrics or executor close reconcile exposure."
                 )
                 skipped += 1
             except Exception as exc:
+                self._unrestored_bucket_reservations[trading_pair] = Decimal(str(notional))
                 self.logger().warning(
-                    f"⚠️  Item 9: Unexpected error restoring bucket state for {trading_pair}: {exc}"
+                    f"⚠️  Item 9: Unexpected error restoring bucket state for {trading_pair}: {exc}; "
+                    "new entries are blocked"
                 )
                 skipped += 1
 
@@ -3526,7 +3572,7 @@ class MultiCoinGridController(ControllerBase):
                         self.logger().warning("⚠️  No volume data available - using all pairs")
 
                     # Take top N by volume that meet minimum threshold and not blacklisted
-                    min_volume = getattr(self.config, 'min_24h_volume_usdt', self.config.min_24h_volume_eur) if pair_volumes else 0  # Skip volume filter if no data
+                    min_volume = self._minimum_quote_volume() if pair_volumes or is_bitget else 0
                     blacklist = self.config.get_effective_blacklist(self.config.connector_name)
                     threshold_pairs = {
                         pair for pair, volume in sorted_pairs
@@ -4102,10 +4148,7 @@ class MultiCoinGridController(ControllerBase):
                 method="refresh",
                 available=len(quote_pairs),
                 threshold_qualified=sum(
-                    volume >= float(getattr(
-                        self.config, 'min_24h_volume_usdt',
-                        self.config.min_24h_volume_eur
-                    ))
+                    volume >= float(self._minimum_quote_volume())
                     and pair_spreads.get(pair, 1.0) <= 0.005
                     for pair, volume in pair_volumes.items()
                 ),
@@ -4308,7 +4351,7 @@ class MultiCoinGridController(ControllerBase):
             now = _time.time()
 
             max_coins = self.config.max_coins_to_monitor
-            min_volume = float(getattr(self.config, 'min_24h_volume_usdt', self.config.min_24h_volume_eur))
+            min_volume = float(self._minimum_quote_volume())
             spread_limit = 0.005  # 0.5%
             blacklist = self.config.get_effective_blacklist(self.config.connector_name)
             cooldown = getattr(self.config, 'pool_membership_cooldown_seconds', 0)
@@ -4452,7 +4495,7 @@ class MultiCoinGridController(ControllerBase):
 
         # Get blacklist and use the same route admission gate as discovery/refresh.
         blacklist = self.config.get_effective_blacklist(self.config.connector_name)
-        min_volume = float(getattr(self.config, 'min_24h_volume_usdt', self.config.min_24h_volume_eur))
+        min_volume = float(self._minimum_quote_volume())
         spread_limit = 0.005  # 0.5%
 
         # Find new coins not yet monitored, sorted by volume (highest first)
@@ -5965,6 +6008,7 @@ class MultiCoinGridController(ControllerBase):
                 self.logger().info(f"✨ STARTING new grid on {best_coin}")
 
             # Create new grid executor
+            primary_created = False
             try:
                 # ============================================================
                 # FULLY DYNAMIC ALLOCATION - Works with any account size
@@ -6002,7 +6046,6 @@ class MultiCoinGridController(ControllerBase):
                 # Use the dynamically calculated values
                 total_capital = allocation.available_capital
                 current_max_slots = allocation.num_coins
-                per_coin_capital = allocation.capital_per_coin
                 dynamic_num_grids = allocation.num_grids
 
                 self.logger().info(
@@ -6014,80 +6057,16 @@ class MultiCoinGridController(ControllerBase):
                 # Store dynamic grid count for _create_grid_action
                 self._dynamic_num_grids = dynamic_num_grids
 
-                # ===== V2-06: BEAR-LIGHT SIZE MULTIPLIER =====
-                # When in auto BEAR-light mode, reduce position size to limit downside.
-                regime_detection_cfg_v206 = getattr(self.config, 'adaptive_regime_detection', {}) or {}
-                if (
-                    self._last_detected_regime == "BEAR"
-                    and regime_detection_cfg_v206.get('bear_auto_light_enabled', False)
-                ):
-                    bear_size_mult = float(regime_detection_cfg_v206.get('bear_size_multiplier', 0.5))
-                    original_capital = per_coin_capital
-                    per_coin_capital = Decimal(str(float(per_coin_capital) * bear_size_mult))
-                    self.logger().info(
-                        f"🐻✨ BEAR-LIGHT sizing: {float(original_capital):.2f} × {bear_size_mult} "
-                        f"= {float(per_coin_capital):.2f} {self.config.quote_asset}"
-                    )
-
-                # ===== FEATURE 1.2: APPLY TIME-BASED POSITION SIZE ADJUSTMENT =====
-                if self.time_based_filter:
-                    time_decision = self.time_based_filter.check_trading_permission()
-                    per_coin_capital = self.time_based_filter.get_position_size_adjustment(float(per_coin_capital))
-                    per_coin_capital = Decimal(str(per_coin_capital))
-                    if time_decision.risk_multiplier != 1.0:
-                        self.logger().info(
-                            f"⏰ Feature 1.2: Position size adjusted by {time_decision.risk_multiplier}x "
-                            f"(€{total_capital / Decimal(str(current_max_slots)):.2f} → €{per_coin_capital:.2f})"  # noqa: E501
-                        )
-
-                adjusted_size = self._calculate_volatility_adjusted_position_size(best_coin, per_coin_capital)
-
-                # Feature 1.2b: Apply liquidity-aware sizing cap
-                if self.liquidity_aware_sizer:
-                    # Calculate actual multiplier applied
-                    if per_coin_capital > 0:
-                        actual_multiplier = float(adjusted_size / per_coin_capital)
-                        adjusted_size = self.liquidity_aware_sizer.apply_sizing_cap(
-                            base_size=per_coin_capital,
-                            calculated_multiplier=actual_multiplier,
-                            coin_symbol=best_coin
-                        )
-
-                # CRITICAL SAFETY CHECK: Ensure adjusted_size never exceeds available capital
-                # This prevents budget check failures when volatility sizing increases position size
-                if adjusted_size > per_coin_capital:
-                    self.logger().warning(
-                        f"⚠️  Adjusted size (€{adjusted_size:.2f}) exceeds available capital (€{per_coin_capital:.2f}) - capping to available"
-                    )
-                    adjusted_size = per_coin_capital
-
-                # PARALLEL SLOT GUARD: Cap per-slot allocation to leave room for other slots.
-                # Without this, the first slot can take 48-60% of capital, starving the 2nd slot.
-                # Use total balance (available + reserved) as baseline for fair split.
-                # Capital-adaptive: only reserve room for slots the balance can actually fund
-                # (allocation.num_coins), so a small account is not split over phantom slots.
-                parallel_slots = min(self.max_simultaneous_coins, max(1, current_max_slots))
-                if parallel_slots > 1:
-                    total_balance_for_cap = raw_available_balance
-                    # 90% of fair share: e.g., 2 coins → 45% each, 3 coins → 30% each
-                    max_per_slot_pct = Decimal("0.90") / Decimal(str(parallel_slots))
-                    max_per_slot = total_balance_for_cap * max_per_slot_pct
-                    if adjusted_size > max_per_slot:
-                        self.logger().info(
-                            f"📊 PARALLEL SLOT CAP: {adjusted_size:.2f} → {max_per_slot:.2f} "
-                            f"(max {float(max_per_slot_pct) * 100:.0f}% of {total_balance_for_cap:.2f} "
-                            f"to leave room for {parallel_slots - 1} other slot(s))"
-                        )
-                        adjusted_size = max_per_slot
-
-                _fits, adjusted_size = self._slot_fits_risk_budget(best_coin, adjusted_size)
-                if not _fits:
+                adjusted_size = self._calculate_entry_notional(
+                    best_coin, allocation, raw_available_balance
+                )
+                if adjusted_size is None:
                     self._release_capital_skipped_monitoring(best_coin)
                     return actions
 
                 self.logger().info(
                     f"💰 Capital allocation: €{total_capital} / {current_max_slots} coins"
-                    f" = €{per_coin_capital:.2f} per coin"
+                    f" = €{allocation.capital_per_coin:.2f} per coin"
                 )
 
                 # 🔧 RACE CONDITION GUARD: Final check before creating grid
@@ -6098,182 +6077,18 @@ class MultiCoinGridController(ControllerBase):
                     )
                     return actions
 
-                # US-005: Professional Risk Manager check before grid creation
-                # Check daily loss limit, max positions, rolling PnL
-                if not self._professional_risk_allows(best_coin):
-                    return actions
-
-                # Item 4: Daily coin kill switch — block if coin lost >= 2R today
-                if getattr(self.config, "daily_kill_switch_enabled", True):
-                    if self.risk_manager.is_coin_disabled_today(best_coin):
-                        daily_pnl = self.risk_manager.get_coin_daily_pnl(best_coin)
-                        self.logger().warning(
-                            f"🚫 COIN_DISABLED_TODAY {best_coin}: "
-                            f"daily_pnl={daily_pnl:.2f} < -2R — skipping"
-                        )
-                        return actions
-
-                # Item 4: Half size if coin lost >= 1R today
-                if getattr(self.config, "daily_kill_switch_enabled", True):
-                    if self.risk_manager.is_coin_halved_today(best_coin):
-                        daily_pnl = self.risk_manager.get_coin_daily_pnl(best_coin)
-                        self.logger().info(
-                            f"📉 HALF_SIZE_TODAY {best_coin}: "
-                            f"daily_pnl={daily_pnl:.2f} < -1R — halving position size"
-                        )
-                        adjusted_size = adjusted_size * Decimal("0.5")
-
-                # US-004: Check budget availability BEFORE creating grid
-                # This prevents over-allocation when multiple grids are created in same cycle
-                budget_check = self.budget_allocator.check_budget(
-                    total_balance=raw_available_balance,
-                    required_quote=adjusted_size,
-                    symbol=best_coin
+                adjusted_size = self._finalize_entry_notional(
+                    best_coin, adjusted_size, raw_available_balance
                 )
-                if not budget_check.is_allowed:
-                    self.logger().warning(
-                        f"🚫 Budget check failed for {best_coin}: {budget_check.reason}"
-                    )
-                    return actions
-
-                # ── Item 13: Session edge detector ───────────────────────
-                try:
-                    from multi_coin_grid_pro.persistence.trade_label_store import session_from_utc
-                    _cur_session = session_from_utc(datetime.utcnow().timestamp())
-                    if self.session_edge_detector.should_avoid_session(
-                        session=_cur_session,
-                        labels=self._trade_labels,
-                        coin=best_coin,
-                    ):
-                        self.logger().info(
-                            f"⏰ Session edge: avoiding {best_coin} in {_cur_session}"
-                        )
-                        return actions
-                except Exception as _e:
-                    self.logger().warning(f"⚠️  Session edge check failed: {_e}")
-
-                # ── Item 5: Trade quality score ───────────────────────────
-                try:
-                    _trend = self.trend_calculator.get_trend(best_coin) if self.trend_calculator else None
-                    _spread = float(self.pair_spreads.get(best_coin, 0.005))
-                    _vol = float(_trend.volatility) if _trend and _trend.volatility else 0.02
-                    _qs = self.quality_scorer.score(
-                        regime=self._last_detected_regime or "NEUTRAL",
-                        rsi=50.0,
-                        spread_pct=_spread,
-                        depth_multiple=1.0,
-                        atr_pct=_vol,
-                        btc_1h_pct=0.0,
-                    )
-                    self._quality_score = _qs.total
-                    self.logger().info(
-                        f"🎯 Quality score {best_coin}: {_qs.total:.0f}/100"
-                        f" (regime={_qs.regime}"
-                        f" spread={_qs.spread}"
-                        f" vol={_qs.volatility})"
-                    )
-                except Exception as _e:
-                    self.logger().warning(f"⚠️  Quality scorer failed: {_e}")
-                    self._quality_score = 50.0
-
-                # ── Item 1: Entry gateway ─────────────────────────
-                try:
-                    _decision = self.entry_gateway.can_enter(
-                        symbol=best_coin,
-                        requested_notional=adjusted_size,
-                        now=time.time(),
-                        quality_score=int(self._quality_score),
-                    )
-                    if not _decision.allowed:
-                        self.logger().info(
-                            f"🚪 Entry gateway blocked {best_coin}: {_decision.reason}"
-                        )
-                        return actions
-                except Exception as _e:
-                    self.logger().warning(f"⚠️  Entry gateway failed: {_e}")
-
-                # ── Item 9: Risk bucket exposure check ───────────────────
-                try:
-                    from multi_coin_grid_pro.core.risk_buckets import MarketMetrics
-                    _vol = getattr(self, 'pair_volumes', {}).get(best_coin)
-                    _spr = getattr(self, 'pair_spreads', {}).get(best_coin)
-                    _metrics = (
-                        MarketMetrics(
-                            volume_24h_usd=float(_vol),
-                            spread_pct=float(_spr) * 100.0,
-                        )
-                        if _vol is not None and _spr is not None
-                        else None
-                    )
-                    _bucket_ok, _bucket_reason = self.bucket_tracker.can_add(
-                        best_coin, float(adjusted_size), metrics=_metrics
-                    )
-                    if not _bucket_ok:
-                        self.logger().info(
-                            f"🪣 Bucket cap {best_coin}: {_bucket_reason}"
-                        )
-                        return actions
-                except Exception as _e:
-                    self.logger().warning(f"⚠️  Bucket tracker failed: {_e}")
-
-                # ── Item 8: Quality-based position sizing ─────────────────
-                try:
-                    _halved = self.risk_manager.is_coin_halved_today(best_coin)
-                    _q_mult = quality_size_multiplier(self._quality_score, halved=_halved)
-                    if _q_mult != 1.0:
-                        self.logger().info(
-                            f"📊 Quality sizing {best_coin}:"
-                            f" score={self._quality_score:.0f} → {_q_mult:.2f}x"
-                            f" ({float(adjusted_size):.2f}→{float(adjusted_size) * _q_mult:.2f})"
-                        )
-                        adjusted_size = adjusted_size * Decimal(str(_q_mult))
-                except Exception as _e:
-                    self.logger().warning(f"⚠️  Quality sizing failed: {_e}")
-                # ─────────────────────────────────────────────────────────
-
-                # Definitive size after all multipliers must still fit the risk budget
-                _fits, adjusted_size = self._slot_fits_risk_budget(best_coin, adjusted_size)
-                if not _fits:
-                    self._release_capital_skipped_monitoring(best_coin)
+                if adjusted_size is None:
                     return actions
 
                 grid_action = self._create_grid_action(best_coin, adjusted_size)
-                if grid_action:
+                if grid_action and self._register_grid_reservations(
+                    best_coin, grid_action, now_ts, primary=True
+                ):
                     actions.append(grid_action)
-                    applied_notional = Decimal(str(grid_action.executor_config.total_amount_quote))
-                    # Phase 1.4: Track exposure when creating executor
-                    self._update_exposure_tracking(best_coin, applied_notional)
-                    self._active_executor_notional = applied_notional
-                    self.risk_manager.register_open_trade(
-                        symbol=best_coin,
-                        notional=applied_notional,
-                        now=now_ts,
-                    )
-                    self._next_allocation_quote = None
-                    # Item 9: Register pending notional in bucket tracker
-                    try:
-                        from multi_coin_grid_pro.core.risk_buckets import MarketMetrics
-                        _vol = getattr(self, 'pair_volumes', {}).get(best_coin)
-                        _spr = getattr(self, 'pair_spreads', {}).get(best_coin)
-                        _m = (MarketMetrics(float(_vol), float(_spr) * 100.0)
-                              if _vol is not None and _spr is not None else None)
-                        self.bucket_tracker.set_pending(best_coin, float(applied_notional), metrics=_m)
-                    except Exception as _bte:
-                        self.logger().warning(f"⚠️  Bucket tracker set_pending failed: {_bte}")
-
-                    # MULTI-COIN: Track in active_coins dictionary
-                    if grid_action.executor_config and grid_action.executor_config.id:
-                        self.active_coins[best_coin] = grid_action.executor_config.id
-                        # US-004: Reserve budget for this executor
-                        self.budget_allocator.reserve(
-                            executor_id=grid_action.executor_config.id,
-                            symbol=best_coin,
-                            amount=applied_notional,
-                            grid_levels=self._dynamic_num_grids or self.config.num_grids,
-                            timestamp=time.time()
-                        )
-                        self.logger().info(
-                            f"📊 Active coins: {list(self.active_coins.keys())} ({len(self.active_coins)}/{self._get_current_max_slots()})")  # noqa: E501
+                    primary_created = True
                 else:
                     self.logger().error(f"❌ Failed to create grid action for {best_coin}")
             except Exception as e:
@@ -6281,13 +6096,11 @@ class MultiCoinGridController(ControllerBase):
                 import traceback
                 self.logger().error(traceback.format_exc())
 
-            # Reset performance counter for this coin (it's performing!)
-            if best_coin in self.coin_performance:
-                self.coin_performance[best_coin] = 0
-
-            # Update state (legacy single-coin tracking + new multi-coin)
-            self.active_coin = best_coin
-            self.last_switch_time = self.market_data_provider.time()
+            if primary_created:
+                if best_coin in self.coin_performance:
+                    self.coin_performance[best_coin] = 0
+                self.active_coin = best_coin
+                self.last_switch_time = self.market_data_provider.time()
 
         # MULTI-COIN: Process remaining coins from top_coins (if any slots still available)
         max_slots_for_loop = self._get_current_max_slots()
@@ -6393,89 +6206,32 @@ class MultiCoinGridController(ControllerBase):
                         )
                         continue
 
-                    per_coin_capital = allocation.capital_per_coin
-                    adjusted_size = self._calculate_volatility_adjusted_position_size(candidate_coin, per_coin_capital)
-
-                    # Feature 1.2b: Apply liquidity-aware sizing cap (fallback path)
-                    if self.liquidity_aware_sizer:
-                        if per_coin_capital > 0:
-                            actual_multiplier = float(adjusted_size / per_coin_capital)
-                            adjusted_size = self.liquidity_aware_sizer.apply_sizing_cap(
-                                base_size=per_coin_capital,
-                                calculated_multiplier=actual_multiplier,
-                                coin_symbol=candidate_coin
-                            )
-
-                    # CRITICAL SAFETY CHECK: Cap adjusted_size at available capital
-                    if adjusted_size > per_coin_capital:
-                        self.logger().warning(
-                            f"⚠️  Adjusted size (€{adjusted_size:.2f}) exceeds available capital (€{per_coin_capital:.2f}) - capping to available"
-                        )
-                        adjusted_size = per_coin_capital
-
-                    _fits, adjusted_size = self._slot_fits_risk_budget(candidate_coin, adjusted_size)
-                    if not _fits:
+                    adjusted_size = self._calculate_entry_notional(
+                        candidate_coin, allocation, raw_available_balance
+                    )
+                    if adjusted_size is None:
                         continue
 
                     self.logger().info(
-                        f"      💰 Allocating €{per_coin_capital:.2f} (adjusted: €{adjusted_size:.2f})"
+                        f"      💰 Allocating €{allocation.capital_per_coin:.2f} "
+                        f"(adjusted: €{adjusted_size:.2f})"
                     )
 
-                    # US-005: Professional Risk Manager check before grid creation
-                    if not self._professional_risk_allows(candidate_coin):
-                        continue
-
-                    # US-004: Check budget availability BEFORE creating grid
-                    # Account for already-reserved capital from previous coins in this cycle
-                    budget_check = self.budget_allocator.check_budget(
-                        total_balance=raw_available_balance,
-                        required_quote=adjusted_size,
-                        symbol=candidate_coin
+                    adjusted_size = self._finalize_entry_notional(
+                        candidate_coin, adjusted_size, raw_available_balance
                     )
-                    if not budget_check.is_allowed:
-                        self.logger().warning(
-                            f"      🚫 Budget check failed for {candidate_coin}: {budget_check.reason}"
-                        )
+                    if adjusted_size is None:
                         continue
 
                     grid_action = self._create_grid_action(candidate_coin, adjusted_size)
-                    if grid_action:
+                    if grid_action and self._register_grid_reservations(
+                        candidate_coin, grid_action, now_ts, primary=False
+                    ):
                         actions.append(grid_action)
-                        applied_notional = Decimal(str(grid_action.executor_config.total_amount_quote))
-
-                        # Track exposure
-                        self._update_exposure_tracking(candidate_coin, applied_notional)
-                        self.risk_manager.register_open_trade(
-                            symbol=candidate_coin,
-                            notional=applied_notional,
-                            now=now_ts,
+                        self.logger().info(
+                            f"      📊 Added {candidate_coin} to active coins: "
+                            f"{list(self.active_coins.keys())} ({len(self.active_coins)}/{max_slots_for_loop})"  # noqa: E501
                         )
-                        # Item 9: Register pending notional in bucket tracker
-                        try:
-                            from multi_coin_grid_pro.core.risk_buckets import MarketMetrics
-                            _vol = getattr(self, 'pair_volumes', {}).get(candidate_coin)
-                            _spr = getattr(self, 'pair_spreads', {}).get(candidate_coin)
-                            _m = (MarketMetrics(float(_vol), float(_spr) * 100.0)
-                                  if _vol is not None and _spr is not None else None)
-                            self.bucket_tracker.set_pending(candidate_coin, float(applied_notional), metrics=_m)
-                        except Exception as _bte:
-                            self.logger().warning(f"⚠️  Bucket tracker set_pending failed: {_bte}")
-
-                        # Track in active_coins
-                        if grid_action.executor_config and grid_action.executor_config.id:
-                            self.active_coins[candidate_coin] = grid_action.executor_config.id
-                            # US-004: Reserve budget for this executor
-                            self.budget_allocator.reserve(
-                                executor_id=grid_action.executor_config.id,
-                                symbol=candidate_coin,
-                                amount=applied_notional,
-                                grid_levels=self._dynamic_num_grids or self.config.num_grids,
-                                timestamp=time.time()
-                            )
-                            self.logger().info(
-                                f"      📊 Added {candidate_coin} to active coins: "
-                                f"{list(self.active_coins.keys())} ({len(self.active_coins)}/{max_slots_for_loop})"  # noqa: E501
-                            )
 
                         # Reset performance counter
                         if candidate_coin in self.coin_performance:
@@ -6940,6 +6696,9 @@ class MultiCoinGridController(ControllerBase):
                 bucket_tracker.clear_coin(trading_pair)
         except Exception as _bte:
             self.logger().warning(f"⚠️  Bucket tracker clear_coin failed: {_bte}")
+        unrestored = getattr(self, "_unrestored_bucket_reservations", None)
+        if unrestored is not None:
+            unrestored.pop(trading_pair, None)
 
         price_history = getattr(self, "price_history_for_volatility", {})
         if trading_pair in price_history:
@@ -8101,40 +7860,23 @@ class MultiCoinGridController(ControllerBase):
                     stale_key = f"{trading_pair}_{executor_id}"
                     self._stale_executor_counts[stale_key] = self._stale_executor_counts.get(stale_key, 0) + 1
 
-                    # After 10 consecutive checks (roughly 100 seconds), cleanup the stale reference
-                    if self._stale_executor_counts[stale_key] >= 10:
+                    # Absence is not terminal evidence: retain all reservations and ownership
+                    # until the executor returns or a proven close/reject path releases them.
+                    if self._stale_executor_counts[stale_key] == 10:
                         self.logger().warning(
-                            f"🧹 Cleaning up stale executor reference: {trading_pair} "
-                            f"(executor {executor_id[:8]}... not found after {self._stale_executor_counts[stale_key]} checks)"
+                            f"🧹 Stale executor reference: {trading_pair} "
+                            f"(executor {executor_id[:8]}... not found after 10 checks; "
+                            "ownership and reservations retained)"
                         )
-
-                        # Remove from active_coins
-                        if trading_pair in self.active_coins:
-                            del self.active_coins[trading_pair]
-
-                        # Clean up related tracking
-                        if trading_pair in self.entry_prices:
-                            del self.entry_prices[trading_pair]
-                            # T1-K4: Remove from SQLite
-                            if self.entry_price_store:
-                                try:
-                                    self.entry_price_store.delete(trading_pair)
-                                except Exception:
-                                    pass
-                        if executor_id in self._executor_creation_timestamps:
-                            del self._executor_creation_timestamps[executor_id]
-
-                        # Clear counter
-                        del self._stale_executor_counts[stale_key]
 
                         # Send Telegram alert
                         if hasattr(self, 'telegram_alerter') and self.telegram_alerter.enabled:
                             self.telegram_alerter.warning(
-                                f"<b>🧹 STALE EXECUTOR CLEANED</b>\n\n"
+                                f"<b>🧹 STALE EXECUTOR DETECTED</b>\n\n"
                                 f"• Pair: <b>{trading_pair}</b>\n"
                                 f"• Executor: {executor_id[:16]}...\n"
                                 f"• Reason: Executor not found in orchestrator\n\n"
-                                f"⚠️ Check for orphaned open orders on exchange!"
+                                f"• Action: reservations retained; verify executor/order ownership\n"
                             )
                     continue
 
@@ -8726,6 +8468,16 @@ class MultiCoinGridController(ControllerBase):
         remaining total exposure and the headroom of its risk bucket (all relative to the current
         risk reference). Returns (allowed size >= 0, name of the binding limit or "").
         """
+        self._retry_unrestored_bucket_reservations()
+        if getattr(self, "_unrestored_bucket_reservations", None):
+            pairs = sorted(self._unrestored_bucket_reservations)
+            if should_log("bucket_restore_incomplete", interval_sec=300):
+                self.logger().warning(
+                    "Bucket capacity blocked: active exposure could not be restored for %s",
+                    pairs,
+                )
+            return Decimal("0"), "bucket_restore_incomplete"
+
         reference = Decimal(str(self.config.risk_reference_balance))
         coin_exposure = self.current_exposure_per_coin.get(symbol, Decimal("0"))
         limits = {
@@ -8767,6 +8519,317 @@ class MultiCoinGridController(ControllerBase):
                 f"CAPITAL CAP {symbol}: slot {size:.2f} -> {limited:.2f} {self.config.quote_asset} ({binding})"
             )
         return True, limited
+
+    def _entry_market_metrics(self, symbol: str):
+        """Return current quote-volume/spread evidence, or None when either metric is missing."""
+        from multi_coin_grid_pro.core.risk_buckets import MarketMetrics
+
+        volume = getattr(self, "pair_volumes", {}).get(symbol)
+        spread = getattr(self, "pair_spreads", {}).get(symbol)
+        if volume is None or spread is None:
+            return None
+        try:
+            return MarketMetrics(float(volume), float(spread) * 100.0)
+        except (TypeError, ValueError) as exc:
+            self.logger().warning("[RISK_METRICS] %s invalid volume/spread data: %s", symbol, exc)
+            return None
+
+    def _retry_unrestored_bucket_reservations(self) -> None:
+        """Restore unknown-asset exposure once fresh volume/spread evidence is available."""
+        unrestored = getattr(self, "_unrestored_bucket_reservations", None)
+        if not unrestored:
+            return
+        for symbol, notional in list(unrestored.items()):
+            metrics = self._entry_market_metrics(symbol)
+            if metrics is None:
+                continue
+            try:
+                self.bucket_tracker.set_pending(symbol, float(notional), metrics=metrics)
+            except Exception as exc:
+                self.logger().warning(
+                    "[BUCKET_RESTORE] %s still unclassified: %s", symbol, exc
+                )
+                continue
+            del unrestored[symbol]
+            self.logger().info(
+                "[BUCKET_RESTORE] %s restored at %s after market metrics became available",
+                symbol, notional,
+            )
+
+    def _register_grid_reservations(
+        self,
+        symbol: str,
+        grid_action,
+        now_ts: float,
+        primary: bool = False,
+    ) -> bool:
+        """Commit controller reservations atomically before returning a create action."""
+        executor_config = getattr(grid_action, "executor_config", None)
+        executor_id = getattr(executor_config, "id", None)
+        if not executor_id:
+            self.logger().error("[RESERVATION] %s grid has no executor id", symbol)
+            return False
+
+        notional = Decimal(str(executor_config.total_amount_quote))
+        if notional <= 0:
+            self.logger().error("[RESERVATION] %s has non-positive notional %s", symbol, notional)
+            return False
+
+        reserved = self.budget_allocator.reserve(
+            executor_id=executor_id,
+            symbol=symbol,
+            amount=notional,
+            grid_levels=self._dynamic_num_grids or self.config.num_grids,
+            timestamp=now_ts,
+        )
+        if not reserved:
+            self.logger().error(
+                "[RESERVATION] %s executor %s could not reserve budget",
+                symbol, executor_id,
+            )
+            return False
+
+        exposure_added = False
+        active_added = False
+        risk_registered = False
+        try:
+            self.bucket_tracker.set_pending(
+                symbol, float(notional), metrics=self._entry_market_metrics(symbol)
+            )
+            self._update_exposure_tracking(symbol, notional)
+            exposure_added = True
+            self.active_coins[symbol] = executor_id
+            active_added = True
+            self.risk_manager.register_open_trade(
+                symbol=symbol,
+                notional=notional,
+                now=now_ts,
+            )
+            risk_registered = True
+        except Exception as exc:
+            self.logger().error("[RESERVATION] %s registration failed: %s", symbol, exc)
+            if risk_registered:
+                self.risk_manager.release_allocation(symbol)
+            if active_added:
+                self.active_coins.pop(symbol, None)
+            if exposure_added:
+                self._update_exposure_tracking(symbol, -notional)
+            self.bucket_tracker.clear_coin(symbol)
+            self.budget_allocator.release(executor_id)
+            return False
+
+        entry_price = Decimal(str(executor_config.custom_info["controller_entry_price"]))
+        if primary:
+            self.active_executor_id = executor_id
+            self._active_executor_notional = notional
+            self._next_allocation_quote = None
+        if not hasattr(self, "_executor_creation_times"):
+            self._executor_creation_times = {}
+        self._executor_creation_times[executor_id] = now_ts
+        if not hasattr(self, "_executor_creation_timestamps"):
+            self._executor_creation_timestamps = {}
+        self._executor_creation_timestamps[executor_id] = now_ts
+        if hasattr(self, "professional_risk_manager"):
+            self.professional_risk_manager.position_high_water_marks.pop(symbol, None)
+        self.entry_prices[symbol] = entry_price
+        if self.entry_price_store:
+            try:
+                self.entry_price_store.save(symbol, entry_price, executor_id=executor_id)
+            except Exception as exc:
+                self.logger().error("T1-K4: Failed to persist entry price for %s: %s", symbol, exc)
+        self.last_grid_creation_time = now_ts
+        self.last_grid_price[symbol] = entry_price
+        self.logger().info("📌 Entry state committed for %s: €%.4f", symbol, float(entry_price))
+        self.logger().info(
+            "📊 Active coins: %s (%s/%s)",
+            list(self.active_coins), len(self.active_coins), self._get_current_max_slots(),
+        )
+        return True
+
+    def _score_entry_quality(self, symbol: str) -> float:
+        try:
+            trend = self.trend_calculator.get_trend(symbol) if self.trend_calculator else None
+            spread = float(getattr(self, "pair_spreads", {}).get(symbol, 0.005))
+            volatility = float(trend.volatility) if trend and trend.volatility else 0.02
+            result = self.quality_scorer.score(
+                regime=self._last_detected_regime or "NEUTRAL",
+                rsi=50.0,
+                spread_pct=spread,
+                depth_multiple=1.0,
+                atr_pct=volatility,
+                btc_1h_pct=0.0,
+            )
+            score = float(result.total)
+            self.logger().info(
+                "🎯 Quality score %s: %.0f/100 (regime=%s spread=%s vol=%s)",
+                symbol, score, result.regime, result.spread, result.volatility,
+            )
+            return score
+        except Exception as exc:
+            self.logger().warning("⚠️  Quality scorer failed: %s", exc)
+            return 50.0
+
+    def _calculate_entry_notional(
+        self,
+        symbol: str,
+        allocation,
+        raw_available_balance: Decimal,
+    ) -> Optional[Decimal]:
+        """Apply every configured position-size adjustment once for all new-entry routes."""
+        base_size = allocation.capital_per_coin
+
+        regime_detection_cfg = getattr(self.config, "adaptive_regime_detection", {}) or {}
+        if (
+            self._last_detected_regime == "BEAR"
+            and regime_detection_cfg.get("bear_auto_light_enabled", False)
+        ):
+            multiplier = Decimal(str(regime_detection_cfg.get("bear_size_multiplier", 0.5)))
+            original = base_size
+            base_size *= multiplier
+            self.logger().info(
+                "🐻✨ BEAR-LIGHT sizing: %.2f × %s = %.2f %s",
+                float(original), multiplier, float(base_size), self.config.quote_asset,
+            )
+
+        if self.time_based_filter:
+            decision = self.time_based_filter.check_trading_permission()
+            before_time = base_size
+            base_size = Decimal(str(
+                self.time_based_filter.get_position_size_adjustment(float(base_size))
+            ))
+            if decision.risk_multiplier != 1.0:
+                self.logger().info(
+                    "⏰ Feature 1.2: Position size adjusted by %sx (%.2f → %.2f)",
+                    decision.risk_multiplier, float(before_time), float(base_size),
+                )
+
+        adjusted_size = self._calculate_volatility_adjusted_position_size(symbol, base_size)
+        if self.liquidity_aware_sizer and base_size > 0:
+            adjusted_size = self.liquidity_aware_sizer.apply_sizing_cap(
+                base_size=base_size,
+                calculated_multiplier=float(adjusted_size / base_size),
+                coin_symbol=symbol,
+            )
+
+        if adjusted_size > base_size:
+            self.logger().warning(
+                "⚠️  Adjusted size (%.2f) exceeds sized base (%.2f) before final caps",
+                float(adjusted_size), float(base_size),
+            )
+
+        if getattr(self.config, "daily_kill_switch_enabled", True):
+            if self.risk_manager.is_coin_disabled_today(symbol):
+                self.logger().warning(
+                    "🚫 COIN_DISABLED_TODAY %s: daily_pnl=%.2f < -2R — skipping",
+                    symbol, self.risk_manager.get_coin_daily_pnl(symbol),
+                )
+                return None
+            if self.risk_manager.is_coin_halved_today(symbol):
+                self.logger().info(
+                    "📉 HALF_SIZE_TODAY %s: daily_pnl=%.2f < -1R — applying 0.5x once",
+                    symbol, self.risk_manager.get_coin_daily_pnl(symbol),
+                )
+                adjusted_size *= Decimal("0.5")
+
+        self._quality_score = self._score_entry_quality(symbol)
+        quality_multiplier = Decimal(str(quality_size_multiplier(
+            int(self._quality_score),
+            halved=False,
+        )))
+        if quality_multiplier != Decimal("1"):
+            before_quality = adjusted_size
+            adjusted_size *= quality_multiplier
+            self.logger().info(
+                "📊 Quality sizing %s: score=%.0f → %sx (%.2f→%.2f)",
+                symbol, self._quality_score, quality_multiplier,
+                float(before_quality), float(adjusted_size),
+            )
+
+        parallel_slots = min(self.max_simultaneous_coins, max(1, allocation.num_coins))
+        final_cap = raw_available_balance
+        if parallel_slots > 1:
+            final_cap = min(
+                final_cap,
+                raw_available_balance * Decimal("0.90") / Decimal(str(parallel_slots)),
+            )
+        else:
+            final_cap = min(final_cap, allocation.available_capital)
+        if adjusted_size > final_cap:
+            self.logger().info(
+                "📊 FINAL SLOT CAP %s: %.2f → %.2f (after all size multipliers)",
+                symbol, float(adjusted_size), float(final_cap),
+            )
+            adjusted_size = final_cap
+
+        return max(Decimal("0"), adjusted_size)
+
+    def _finalize_entry_notional(
+        self,
+        symbol: str,
+        size: Decimal,
+        raw_available_balance: Decimal,
+    ) -> Optional[Decimal]:
+        """Apply final fail-closed risk, bucket and balance checks to the exact proposed size."""
+        if not self._professional_risk_allows(symbol):
+            return None
+
+        try:
+            from multi_coin_grid_pro.persistence.trade_label_store import session_from_utc
+
+            session = session_from_utc(self.market_data_provider.time())
+            if self.session_edge_detector.should_avoid_session(
+                session=session,
+                labels=self._trade_labels,
+                coin=symbol,
+            ):
+                self.logger().info("⏰ Session edge: avoiding %s in %s", symbol, session)
+                return None
+        except Exception as exc:
+            self.logger().warning("⚠️  Session edge check failed: %s", exc)
+            return None
+
+        fits, limited = self._slot_fits_risk_budget(symbol, size)
+        if not fits:
+            self._release_capital_skipped_monitoring(symbol)
+            return None
+        size = limited
+
+        try:
+            decision = self.entry_gateway.can_enter(
+                symbol=symbol,
+                requested_notional=size,
+                now=self.market_data_provider.time(),
+                quality_score=int(self._quality_score),
+            )
+            if not decision.allowed:
+                self.logger().info("🚪 Entry gateway blocked %s: %s", symbol, decision.reason)
+                return None
+        except Exception as exc:
+            self.logger().warning("⚠️  Entry gateway failed for %s: %s", symbol, exc)
+            return None
+
+        metrics = self._entry_market_metrics(symbol)
+        try:
+            bucket_ok, bucket_reason = self.bucket_tracker.can_add(
+                symbol, float(size), metrics=metrics
+            )
+            if not bucket_ok:
+                self.logger().info("🪣 Bucket cap %s: %s", symbol, bucket_reason)
+                return None
+        except Exception as exc:
+            self.logger().warning("⚠️  Bucket tracker failed for %s: %s", symbol, exc)
+            return None
+
+        budget_check = self.budget_allocator.check_budget(
+            total_balance=raw_available_balance,
+            required_quote=size,
+            symbol=symbol,
+        )
+        if not budget_check.is_allowed:
+            self.logger().warning("🚫 Budget check failed for %s: %s", symbol, budget_check.reason)
+            return None
+
+        return size
 
     def _risk_budget_admits_slot(self, symbol: str) -> bool:
         """
@@ -10081,7 +10144,7 @@ class MultiCoinGridController(ControllerBase):
         """
         try:
             # Check volume requirement (€100k minimum)
-            min_volume = float(getattr(self.config, 'min_24h_volume_usdt', self.config.min_24h_volume_eur))
+            min_volume = float(self._minimum_quote_volume())
             coin_volume = self.pair_volumes.get(coin, 0)
 
             if coin_volume < min_volume:
@@ -12769,8 +12832,7 @@ class MultiCoinGridController(ControllerBase):
                         f"🔄 Smart refill: Price moved {price_change_pct:.2f}% since last grid "
                         f"(threshold: {threshold}%) - rebuilding grid"
                     )
-                    # Clear old grid price - will be updated below
-                    del self.last_grid_price[symbol]
+                    # The old price is kept until the reservation commit succeeds.
 
         # Get current price
         trend = self.trend_calculator.get_trend(symbol)
@@ -13271,6 +13333,8 @@ class MultiCoinGridController(ControllerBase):
             # Story D1: Use adaptive timeout (volatility-adjusted)
             # Regime-aware: no_fill and no_progress come from regime_timeouts block
             custom_info={
+                "controller_entry_price": str(current_price),
+                "planned_grid_levels": num_grids,
                 "no_fill_timeout_sec": adaptive_timeout_sec,  # D1: Dynamic timeout (regime-aware base)
                 "no_progress_timeout_sec": regime_progress_sec,  # Regime-aware
                 "no_progress_min_loss_pct": self.config.no_progress_min_loss_pct,
@@ -13323,49 +13387,6 @@ class MultiCoinGridController(ControllerBase):
                 controller_id=controller_id,
                 executor_config=grid_config
             )
-
-            # Store executor ID
-            self.active_executor_id = grid_config.id
-
-            # BUG FIX: Track executor creation time for grace period check
-            if not hasattr(self, '_executor_creation_times'):
-                self._executor_creation_times = {}
-            current_timestamp = self.market_data_provider.time()
-            self._executor_creation_times[grid_config.id] = current_timestamp
-
-            # Track creation timestamp for TTL-based cleanup
-            if not hasattr(self, '_executor_creation_timestamps'):
-                self._executor_creation_timestamps = {}
-            self._executor_creation_timestamps[grid_config.id] = current_timestamp
-
-            # Reset high water mark for this symbol so a stale peak from the previous
-            # executor doesn't immediately trigger PROFIT_LOCK on the new grid.
-            if hasattr(self, 'professional_risk_manager'):
-                self.professional_risk_manager.position_high_water_marks.pop(symbol, None)
-
-            # Phase 1.1: Track entry price for stop-loss monitoring
-            self.entry_prices[symbol] = current_price
-            # T1-K4: Persist entry price to SQLite
-            if self.entry_price_store:
-                try:
-                    self.entry_price_store.save(symbol, current_price, executor_id=grid_config.id)
-                except Exception as e:
-                    self.logger().error(f"T1-K4: Failed to persist entry price for {symbol}: {e}")
-
-            # Phase 4.4: Track grid creation time and price for smart refill
-            self.last_grid_creation_time = self.market_data_provider.time()
-            self.last_grid_price[symbol] = current_price
-
-            if self.config.stop_loss_pct is not None:
-                self.logger().info(
-                    f"📌 Entry price tracked for {symbol}: €{current_price:.4f} "
-                    f"(Stop-loss will trigger at €{current_price * (Decimal('1') - self.config.stop_loss_pct):.4f})"
-                )
-            else:
-                self.logger().info(
-                    f"📌 Entry price tracked for {symbol}: €{current_price:.4f} (Stop-loss DISABLED)"
-                )
-
             return action
         except Exception as e:
             self.logger().error(f"❌ Failed to create grid action for {symbol}: {e}")
