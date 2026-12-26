@@ -88,24 +88,26 @@ class TestControllerRotation:
 
             return controller
 
-    def test_rotate_underperforming_coins_no_replacement_needed(self, controller):
+    @pytest.mark.asyncio
+    async def test_rotate_underperforming_coins_no_replacement_needed(self, controller):
         """Test rotation when no coins need replacement"""
         controller.coin_performance = {"XRP-EUR": 2, "ADA-EUR": 3}
         controller.rotation_threshold = 5
 
-        controller._rotate_underperforming_coins()
+        await controller._rotate_underperforming_coins()
 
         # Should not replace anything
         assert len(controller.monitored_coins) == 2
         assert "XRP-EUR" in controller.monitored_coins
         assert "ADA-EUR" in controller.monitored_coins
 
-    def test_rotate_underperforming_coins_replaces_underperforming(self, controller):
+    @pytest.mark.asyncio
+    async def test_rotate_underperforming_coins_replaces_underperforming(self, controller):
         """Test rotation replaces coins that exceed threshold"""
         controller.coin_performance = {"XRP-EUR": 6, "ADA-EUR": 3}  # XRP exceeds threshold
         controller.rotation_threshold = 5
 
-        controller._rotate_underperforming_coins()
+        await controller._rotate_underperforming_coins()
 
         # XRP should be replaced with highest volume coin not monitored (BTC-EUR has 10000 > SOL-EUR 4000)
         assert "XRP-EUR" not in controller.monitored_coins
@@ -113,37 +115,40 @@ class TestControllerRotation:
         assert any(coin in controller.monitored_coins for coin in ["BTC-EUR", "SOL-EUR"])
         assert controller.coin_performance.get("XRP-EUR") is None or "XRP-EUR" not in controller.coin_performance
 
-    def test_rotate_respects_blacklist(self, controller):
+    @pytest.mark.asyncio
+    async def test_rotate_respects_blacklist(self, controller):
         """Test rotation respects blacklist"""
         controller.config.blacklist = ["SOL-EUR"]
         controller.coin_performance = {"XRP-EUR": 6, "ADA-EUR": 3}
         controller.rotation_threshold = 5
 
-        controller._rotate_underperforming_coins()
+        await controller._rotate_underperforming_coins()
 
         # SOL is blacklisted, so BTC should be selected instead (if available)
         # Or no replacement if BTC is also blacklisted/not available
         assert "SOL-EUR" not in controller.monitored_coins
 
-    def test_rotate_respects_volume_threshold(self, controller):
+    @pytest.mark.asyncio
+    async def test_rotate_respects_volume_threshold(self, controller):
         """Test rotation respects minimum volume threshold"""
         controller.config.min_24h_volume_eur = Decimal("8000")  # Higher threshold
         controller.coin_performance = {"XRP-EUR": 6, "ADA-EUR": 3}
         controller.rotation_threshold = 5
 
         # Only BTC-EUR meets volume threshold (10000 > 8000)
-        controller._rotate_underperforming_coins()
+        await controller._rotate_underperforming_coins()
 
         # Should replace with BTC-EUR (only one meeting threshold)
         assert "BTC-EUR" in controller.monitored_coins or len(controller.monitored_coins) == 2
 
-    def test_rotate_respects_spread_limit(self, controller):
+    @pytest.mark.asyncio
+    async def test_rotate_respects_spread_limit(self, controller):
         """Test rotation respects spread limit"""
         controller.pair_spreads["SOL-EUR"] = 0.01  # Too high spread (> 0.5%)
         controller.coin_performance = {"XRP-EUR": 6, "ADA-EUR": 3}
         controller.rotation_threshold = 5
 
-        controller._rotate_underperforming_coins()
+        await controller._rotate_underperforming_coins()
 
         # SOL should not be selected due to high spread
         # Should select BTC-EUR instead (if available and meets criteria)

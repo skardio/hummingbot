@@ -2029,6 +2029,8 @@ class MultiCoinGridController(ControllerBase):
                 max_spread_pct=getattr(self.config, 'max_spread_pct', 0.5),
                 scan_interval_seconds=getattr(self.config, 'pair_scan_interval_seconds', 300),
                 blacklist=list(self.config.get_effective_blacklist(self.config.connector_name)),
+                require_fresh_metrics="bitget" in self.config.connector_name.lower(),
+                preserve_full_rank="bitget" in self.config.connector_name.lower(),
             )
             self.logger().info("✅ US-007: DynamicPairManager initialized (two-tier pair discovery enabled)")
 
@@ -3525,6 +3527,11 @@ class MultiCoinGridController(ControllerBase):
                     # Take top N by volume that meet minimum threshold and not blacklisted
                     min_volume = getattr(self.config, 'min_24h_volume_usdt', self.config.min_24h_volume_eur) if pair_volumes else 0  # Skip volume filter if no data
                     blacklist = self.config.get_effective_blacklist(self.config.connector_name)
+                    threshold_pairs = {
+                        pair for pair, volume in sorted_pairs
+                        if volume >= min_volume
+                        and (not ticker_data or pair_spreads.get(pair, 1.0) <= 0.005)
+                    }
                     filtered_pairs = [(pair, vol) for pair, vol in sorted_pairs if vol
                                       >= min_volume and pair not in blacklist]
 
@@ -3600,8 +3607,8 @@ class MultiCoinGridController(ControllerBase):
                     self._log_monitoring_selection(
                         method="startup",
                         available=len(eur_pairs),
-                        threshold_qualified=len(spread_checked_pairs),
-                        blacklist_excluded=len({pair for pair, _ in sorted_pairs} & set(blacklist)),
+                        threshold_qualified=len(threshold_pairs),
+                        blacklist_excluded=len(threshold_pairs & set(blacklist)),
                         candidates=self._monitoring_candidates,
                     )
                     self.logger().info(f"💡 Pool size: {len(self.all_available_pairs)} pairs available for rotation")
@@ -3768,7 +3775,7 @@ class MultiCoinGridController(ControllerBase):
         if not manual_pairs or len(manual_pairs) == 0:
             # Only rotate in auto-discovery mode
             if len(self.all_available_pairs) > len(self.monitored_coins):
-                self._rotate_underperforming_coins()
+                await self._rotate_underperforming_coins()
         else:
             self.logger().debug("⏭️  Skipping coin rotation (manual trading pairs mode)")
 
@@ -4090,10 +4097,15 @@ class MultiCoinGridController(ControllerBase):
             self._log_monitoring_selection(
                 method="refresh",
                 available=len(quote_pairs),
-                threshold_qualified=len(pair_volumes),
-                blacklist_excluded=len(
-                    set(quote_pairs) & set(self._monitoring_blacklist())
+                threshold_qualified=sum(
+                    volume >= float(getattr(
+                        self.config, 'min_24h_volume_usdt',
+                        self.config.min_24h_volume_eur
+                    ))
+                    and pair_spreads.get(pair, 1.0) <= 0.005
+                    for pair, volume in pair_volumes.items()
                 ),
+                blacklist_excluded=len(set(quote_pairs) & set(self._monitoring_blacklist())),
                 candidates=getattr(self, "_monitoring_candidates", []),
             )
 
@@ -4159,9 +4171,12 @@ class MultiCoinGridController(ControllerBase):
         source = self._live_bitget_order_book_source() if hasattr(self, "_live_bitget_order_book_source") else None
         counts = {"v2": 0, "v3": 0, "unknown": 0}
         for pair in dict.fromkeys(candidates):
-            route = source.order_book_route(pair) if source is not None else (
-                "v2" if self._monitoring_market_supported(pair) else "v3"
-            )
+            if source is not None:
+                route = source.order_book_route(pair)
+            elif self.config.connector_name.removesuffix("_paper_trade") == "bitget":
+                route = None
+            else:
+                route = "v2" if self._monitoring_market_supported(pair) else "v3"
             route = route if route in ("v2", "v3") else "unknown"
             counts[route] += 1
         return counts
@@ -4354,7 +4369,7 @@ class MultiCoinGridController(ControllerBase):
             import traceback
             self.logger().error(traceback.format_exc())
 
-    def _rotate_underperforming_coins(self):
+    async def _rotate_underperforming_coins(self):
         """
         Replace coins that haven't had trades in X updates with new coins from the pool.
         Uses volume-based selection and respects blacklist + pool membership cooldown.
@@ -4424,18 +4439,58 @@ class MultiCoinGridController(ControllerBase):
             self.logger().info("💡 No suitable replacement coins found (all blacklisted or below volume threshold)")
             for coin in coins_to_replace:
                 self.coin_performance[coin] = 0
+            invalid_current = [
+                pair for pair in self.monitored_coins
+                if not self._optional_monitoring_pair_allowed(pair, set(blacklist))
+            ]
+            valid_current = [
+                pair for pair in self.monitored_coins
+                if pair not in invalid_current
+            ]
+            if invalid_current:
+                old_set = set(self.monitored_coins)
+                self.monitored_coins = self._bounded_monitored_coins(valid_current)
+                for pair in old_set - set(self.monitored_coins):
+                    self.coin_performance.pop(pair, None)
+                    self._pool_join_time.pop(pair, None)
+                    self._unsubscribe_from_orderbook(pair)
+            self._log_monitoring_selection(
+                method="rotation",
+                available=len(self.all_available_pairs),
+                threshold_qualified=0,
+                blacklist_excluded=len(set(self.all_available_pairs) & set(blacklist)),
+                candidates=[],
+                reason="no_supported_replacements",
+            )
             return
 
         current = list(self.monitored_coins)
-        protected_base = [
-            pair for pair in current
-            if pair not in set(coins_to_replace)
-        ]
         ranked = [pair for pair, _volume in candidate_pairs]
-        new_monitored = self._bounded_monitored_coins(protected_base + ranked)
+        await self._prepare_monitoring_candidates(ranked)
+        replacement_pairs_ranked = [
+            pair for pair in ranked
+            if self._optional_monitoring_pair_allowed(pair, set(blacklist))
+            and pair not in set(current)
+        ]
+
+        retained = []
+        replacement_iter = iter(replacement_pairs_ranked)
+        for pair in current:
+            pair_is_eligible = pair in set(coins_to_replace)
+            pair_is_supported = self._optional_monitoring_pair_allowed(pair, set(blacklist))
+            if not pair_is_eligible:
+                retained.append(pair)
+            elif not pair_is_supported:
+                replacement = next(replacement_iter, None)
+                if replacement is not None:
+                    retained.append(replacement)
+            else:
+                replacement = next(replacement_iter, None)
+                retained.append(replacement if replacement is not None else pair)
+        new_monitored = self._bounded_monitored_coins(retained)
         new_pairs = set(new_monitored) - set(current)
         dropped_pairs = set(current) - set(new_monitored)
-        replacements = [
+        replacement_pairs = [
             (old, new, self.pair_volumes.get(new, 0))
             for old, new in zip(
                 [pair for pair in current if pair in dropped_pairs],
@@ -4453,9 +4508,9 @@ class MultiCoinGridController(ControllerBase):
             self._pool_join_time.pop(old_coin, None)
             self._unsubscribe_from_orderbook(old_coin)
 
-        if replacements:
-            self.logger().info(f"🔄 Rotated {len(replacements)} underperforming coins (volume-based selection):")
-            for old, new, vol in replacements:
+        if replacement_pairs:
+            self.logger().info(f"🔄 Rotated {len(replacement_pairs)} underperforming coins (volume-based selection):")
+            for old, new, vol in replacement_pairs:
                 self.logger().info(f"   {old} → {new} (€{vol:,.0f} volume)")
         self._log_monitoring_selection(
             method="rotation",
@@ -9205,13 +9260,8 @@ class MultiCoinGridController(ControllerBase):
                 self._log_monitoring_selection(
                     method="dynamic_pair_manager",
                     available=len(self.dynamic_pair_manager.all_pairs),
-                    threshold_qualified=len(ranked_pairs) + len(
-                        getattr(self.dynamic_pair_manager, "candidate_pairs", None) or []
-                    ),
-                    blacklist_excluded=len(
-                        set(self.dynamic_pair_manager.all_pairs)
-                        & set(self._monitoring_blacklist())
-                    ),
+                    threshold_qualified=self.dynamic_pair_manager.last_threshold_qualified,
+                    blacklist_excluded=self.dynamic_pair_manager.last_blacklist_excluded,
                     candidates=self._monitoring_candidates,
                 )
 

@@ -88,7 +88,9 @@ class DynamicPairManager:
         min_volume_24h: float = 100000,  # €100k minimum
         max_spread_pct: float = 0.5,  # 0.5% max spread
         scan_interval_seconds: int = 300,  # Scan every 5 minutes
-        blacklist: Optional[List[str]] = None
+        blacklist: Optional[List[str]] = None,
+        require_fresh_metrics: bool = False,
+        preserve_full_rank: bool = False,
     ):
         self.connector = connector
         self.quote_asset = quote_asset.upper()
@@ -97,6 +99,8 @@ class DynamicPairManager:
         self.max_spread_pct = max_spread_pct
         self.scan_interval_seconds = scan_interval_seconds
         self.blacklist = set(blacklist or [])
+        self.require_fresh_metrics = require_fresh_metrics
+        self.preserve_full_rank = preserve_full_rank
 
         # State
         self.all_pairs: Dict[str, PairMetrics] = {}  # All scanned pairs
@@ -104,6 +108,8 @@ class DynamicPairManager:
         self.candidate_pairs: List[str] = []  # Ranked candidates for promotion
         self.last_full_scan: float = 0.0
         self.last_scan_started: float = 0.0
+        self.last_threshold_qualified: int = 0
+        self.last_blacklist_excluded: int = 0
         self._scan_lock = asyncio.Lock()
 
     async def initialize(self) -> Set[str]:
@@ -191,13 +197,18 @@ class DynamicPairManager:
                 self.last_full_scan = time.time()
 
                 # Log summary
-                qualified_pairs = [
+                threshold_pairs = [
                     p for p in self.all_pairs.values()
-                    if p.last_scanned >= start_time
+                    if (not self.require_fresh_metrics or p.last_scanned >= start_time)
                     and p.volume_24h >= self.min_volume_24h
                     and p.spread_pct <= self.max_spread_pct
-                    and p.symbol not in self.blacklist
                 ]
+                qualified_pairs = [
+                    p for p in threshold_pairs
+                    if p.symbol not in self.blacklist
+                ]
+                self.last_threshold_qualified = len(threshold_pairs)
+                self.last_blacklist_excluded = len(threshold_pairs) - len(qualified_pairs)
 
                 logger.info(f"✅ Full scan complete in {elapsed:.1f}s")
                 logger.info(f"   Total pairs scanned: {scanned_count}")
@@ -460,7 +471,7 @@ class DynamicPairManager:
         # Only metrics from the latest complete scan may enter the current ranking.
         qualified = [
             p for p in self.all_pairs.values()
-            if p.last_scanned >= self.last_scan_started
+            if (not self.require_fresh_metrics or p.last_scanned >= self.last_scan_started)
             and p.volume_24h >= self.min_volume_24h
             and p.spread_pct <= self.max_spread_pct
             and p.symbol not in self.blacklist
@@ -473,7 +484,12 @@ class DynamicPairManager:
         selected = {p.symbol for p in sorted_pairs[:count]}
 
         # Keep the full remainder available to connector-specific route validation.
-        self.candidate_pairs = [p.symbol for p in sorted_pairs[count:]]
+        reserve = sorted_pairs[count:]
+        self.candidate_pairs = [
+            p.symbol for p in reserve
+        ] if self.preserve_full_rank else [
+            p.symbol for p in reserve[:20]
+        ]
 
         return selected
 

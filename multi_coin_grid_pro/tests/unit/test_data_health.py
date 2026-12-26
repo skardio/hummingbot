@@ -159,7 +159,8 @@ class TestPoolRemovalTriggersUnsubscribe:
 class TestRotationTriggersUnsubscribe:
     """Test that rotation triggers unsubscribe for old coins."""
 
-    def test_rotation_unsubscribes_old_coin(self):
+    @pytest.mark.asyncio
+    async def test_rotation_unsubscribes_old_coin(self):
         """Rotated-out coin has its orderbook unsubscribed."""
         ctrl = _make_controller(max_coins=3)
         tracker = _attach_mock_tracker(ctrl)
@@ -174,7 +175,7 @@ class TestRotationTriggersUnsubscribe:
             "ADA-EUR": now - 5000,
         }
 
-        ctrl._rotate_underperforming_coins()
+        await ctrl._rotate_underperforming_coins()
 
         assert "XRP-EUR" not in ctrl.monitored_coins
         assert "XRP-EUR" not in tracker._trading_pairs

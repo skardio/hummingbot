@@ -131,7 +131,7 @@ class TestBitgetController(unittest.TestCase):
     def test_unrelated_pair_can_pass_route_after_closure(self):
         c = self.c
         source = Mock(spec=BitgetAPIOrderBookDataSource)
-        source.requires_v3_order_book.return_value = False
+        source.order_book_route.return_value = "v2"
         c.connector.order_book_tracker._data_source = source
         self.prime()
         self.feed(106, 1033)

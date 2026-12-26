@@ -532,6 +532,7 @@ def test_live_entry_and_grid_factory_block_only_v3_pairs(pair, allowed):
     controller.monitored_coins = [pair]
     source = object.__new__(BitgetAPIOrderBookDataSource)
     source._v3_pairs = {"rSPY-USDT"}
+    source._v2_pairs = {"BTC-USDT", "rV2-USDT"}
     controller.connector = SimpleNamespace(order_book_tracker=SimpleNamespace(_data_source=source))
     controller.logger = MagicMock(return_value=MagicMock())
     with patch.object(MultiCoinGridController, "_check_smart_entry_filter", return_value=True) as entry, \
@@ -596,13 +597,28 @@ def test_bitget_entry_uses_same_route_source_for_live_and_paper(paper):
     assert controller._monitoring_route_rejected("rSPY-USDT") is True
 
 
+def test_bitget_entry_rejects_unknown_route_even_when_not_proven_v3():
+    controller = object.__new__(SpotGridBitgetController)
+    controller.config = SpotGridBitgetConfig(paper_trading=False)
+    controller.monitored_coins = ["UNKNOWN-USDT"]
+    source = object.__new__(BitgetAPIOrderBookDataSource)
+    source._v2_pairs = set()
+    source._v3_pairs = set()
+    controller.connector = SimpleNamespace(
+        order_book_tracker=SimpleNamespace(_data_source=source)
+    )
+    controller.logger = MagicMock(return_value=MagicMock())
+
+    assert controller._entry_market_supported("UNKNOWN-USDT") is False
+
+
 @pytest.mark.parametrize("paper,source_kind,pair,expected", [
     (False, "bitget", "rSPY-USDT", False),
     (False, "bitget", "BTC-USDT", True),
     (False, "bitget", "NEW-USDT", False),  # unproven route is not admitted live
     (True, "bitget", "rSPY-USDT", False),
     (True, "bitget", "NEW-USDT", False),
-    (False, "unknown", "rSPY-USDT", True),
+    (False, "unknown", "rSPY-USDT", False),
 ])
 def test_monitoring_pool_admits_only_proven_v2_routes_live(paper, source_kind, pair, expected):
     controller = object.__new__(SpotGridBitgetController)

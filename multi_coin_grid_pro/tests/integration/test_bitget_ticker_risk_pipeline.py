@@ -254,6 +254,8 @@ def test_dynamic_pair_manager_preserves_full_fresh_qualified_rank_and_blacklist(
         min_volume_24h=2_000_000,
         max_spread_pct=0.2,
         blacklist=["BLOCKED-USDT"],
+        require_fresh_metrics=True,
+        preserve_full_rank=True,
     )
     manager.last_scan_started = 100.0
     for i in range(80):
@@ -293,7 +295,56 @@ def test_dynamic_pair_manager_preserves_full_fresh_qualified_rank_and_blacklist(
     assert "P79-USDT" in manager.candidate_pairs
 
 
-def test_rotation_skips_33_unproven_routes_and_fills_from_full_rank():
+def test_dynamic_pair_manager_preserves_legacy_reserve_behavior_by_default():
+    manager = DynamicPairManager(connector=MagicMock(), quote_asset="USDC")
+    manager.last_scan_started = 100.0
+    for i in range(80):
+        metric = PairMetrics(
+            symbol=f"P{i:02d}-USDC",
+            volume_24h=5_000_000 - i,
+            spread_pct=0.1,
+            last_scanned=99.0 if i == 30 else 100.0,
+        )
+        metric.calculate_score()
+        manager.all_pairs[metric.symbol] = metric
+
+    active = manager._select_best_pairs(30)
+
+    assert len(active) == 30
+    assert len(manager.candidate_pairs) == 20
+    assert "P30-USDC" in manager.candidate_pairs
+
+
+@pytest.mark.asyncio
+async def test_rotation_drops_invalid_current_route_without_replacement():
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 30
+    controller.config.coin_rotation_threshold = 1
+    controller.config.pool_membership_cooldown_seconds = 0
+    controller.config.min_24h_volume_usdt = 1_000_000
+    controller.config.min_24h_volume_eur = Decimal("1_000_000")
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.rotation_threshold = 1
+    controller.monitored_coins = ["INVALID-USDT", "VALID-USDT"]
+    controller.coin_performance = {pair: 2 for pair in controller.monitored_coins}
+    controller._pool_join_time = {pair: 0 for pair in controller.monitored_coins}
+    controller.all_available_pairs = []
+    controller.pair_volumes = {}
+    controller.pair_spreads = {}
+    controller._monitoring_market_supported = lambda pair: pair == "VALID-USDT"
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    controller._prepare_monitoring_candidates = AsyncMock()
+    controller._log_monitoring_selection = MagicMock()
+
+    await controller._rotate_underperforming_coins()
+
+    assert controller.monitored_coins == ["VALID-USDT"]
+    controller._unsubscribe_from_orderbook.assert_called_once_with("INVALID-USDT")
+
+
+@pytest.mark.asyncio
+async def test_rotation_skips_33_unproven_routes_and_fills_from_full_rank():
     controller = bare_controller()
     controller.config.max_coins_to_monitor = 30
     controller.config.min_24h_volume_usdt = 1_000_000
@@ -318,14 +369,16 @@ def test_rotation_skips_33_unproven_routes_and_fills_from_full_rank():
     controller._subscribe_to_orderbook = MagicMock()
     controller._unsubscribe_from_orderbook = MagicMock()
     controller._log_monitoring_selection = MagicMock()
+    controller._prepare_monitoring_candidates = AsyncMock()
 
-    controller._rotate_underperforming_coins()
+    await controller._rotate_underperforming_coins()
 
     assert len(controller.monitored_coins) == 30
     assert set(controller.monitored_coins) == set(candidates[33:63])
 
 
-def test_rotation_keeps_only_17_when_only_17_supported_candidates_exist():
+@pytest.mark.asyncio
+async def test_rotation_keeps_only_17_when_only_17_supported_candidates_exist():
     controller = bare_controller()
     controller.config.max_coins_to_monitor = 30
     controller.config.min_24h_volume_usdt = 1_000_000
@@ -347,10 +400,48 @@ def test_rotation_keeps_only_17_when_only_17_supported_candidates_exist():
     controller._subscribe_to_orderbook = MagicMock()
     controller._unsubscribe_from_orderbook = MagicMock()
     controller._log_monitoring_selection = MagicMock()
+    controller._prepare_monitoring_candidates = AsyncMock()
 
-    controller._rotate_underperforming_coins()
+    await controller._rotate_underperforming_coins()
 
     assert controller.monitored_coins == candidates[33:50]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement_count", [0, 2])
+async def test_rotation_preserves_17_valid_existing_pairs_without_enough_replacements(
+    replacement_count,
+):
+    controller = bare_controller()
+    controller.config.max_coins_to_monitor = 30
+    controller.config.min_24h_volume_usdt = 1_000_000
+    controller.config.min_24h_volume_eur = Decimal("1_000_000")
+    controller.config.coin_rotation_threshold = 1
+    controller.config.pool_membership_cooldown_seconds = 0
+    controller.config.get_effective_blacklist = lambda _name: []
+    controller.rotation_threshold = 1
+    existing = [f"OLD{i:02d}-USDT" for i in range(17)]
+    controller.monitored_coins = existing.copy()
+    controller.coin_performance = {pair: 2 for pair in existing}
+    controller._pool_join_time = {pair: 0 for pair in existing}
+    replacements = [f"NEW{i:02d}-USDT" for i in range(replacement_count)]
+    controller.all_available_pairs = existing + replacements
+    controller.pair_volumes = {
+        pair: 10_000_000 - i
+        for i, pair in enumerate(existing + replacements)
+    }
+    controller.pair_spreads = {pair: 0.001 for pair in existing + replacements}
+    controller._monitoring_market_supported = lambda _pair: True
+    controller._subscribe_to_orderbook = MagicMock()
+    controller._unsubscribe_from_orderbook = MagicMock()
+    controller._prepare_monitoring_candidates = AsyncMock()
+    controller._log_monitoring_selection = MagicMock()
+
+    await controller._rotate_underperforming_coins()
+
+    assert len(controller.monitored_coins) == 17
+    assert set(existing[replacement_count:]) <= set(controller.monitored_coins)
+    assert set(replacements) <= set(controller.monitored_coins)
 
 
 async def run_initial_discovery(controller):

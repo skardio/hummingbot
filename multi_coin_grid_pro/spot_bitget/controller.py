@@ -152,7 +152,10 @@ class SpotGridBitgetController(MultiCoinGridController):
             return True
         tracker = getattr(self.connector, 'order_book_tracker', None)
         source = getattr(tracker, '_data_source', None)
-        if isinstance(source, BitgetAPIOrderBookDataSource) and not source.requires_v3_order_book(symbol):
+        if (
+            isinstance(source, BitgetAPIOrderBookDataSource)
+            and source.order_book_route(symbol) == "v2"
+        ):
             return True
         if not hasattr(self, '_unsupported_entry_pairs'):
             self._unsupported_entry_pairs = set()
@@ -174,7 +177,7 @@ class SpotGridBitgetController(MultiCoinGridController):
     def _monitoring_market_supported(self, pair: str) -> bool:
         """Live pool admits only pairs with a proven V2 order-book route; protected pairs bypass this."""
         source = self._live_bitget_order_book_source()
-        return source is None or source.order_book_route(pair) == "v2"
+        return source is not None and source.order_book_route(pair) == "v2"
 
     def _monitoring_route_rejected(self, pair: str) -> bool:
         """Proven V3 pairs are never admitted, so discovery skips them; unknown routes stay in rank."""

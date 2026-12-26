@@ -241,7 +241,8 @@ class TestPoolMembershipCooldownRefresh:
 class TestPoolMembershipCooldownRotation:
     """Test cooldown logic in _rotate_underperforming_coins."""
 
-    def test_cooldown_blocks_rotation(self):
+    @pytest.mark.asyncio
+    async def test_cooldown_blocks_rotation(self):
         """Coin within cooldown cannot be rotated out even if underperforming."""
         ctrl = _make_controller(cooldown=1800, max_coins=3)
         ctrl.monitored_coins = ["BTC-EUR", "XRP-EUR", "ADA-EUR"]
@@ -256,12 +257,13 @@ class TestPoolMembershipCooldownRotation:
             "ADA-EUR": now - 3600,
         }
 
-        ctrl._rotate_underperforming_coins()
+        await ctrl._rotate_underperforming_coins()
 
         # XRP should NOT be rotated (cooldown active)
         assert "XRP-EUR" in ctrl.monitored_coins
 
-    def test_cooldown_expired_allows_rotation(self):
+    @pytest.mark.asyncio
+    async def test_cooldown_expired_allows_rotation(self):
         """After cooldown, underperforming coin can be rotated."""
         ctrl = _make_controller(cooldown=1800, max_coins=3)
         ctrl.monitored_coins = ["BTC-EUR", "XRP-EUR", "ADA-EUR"]
@@ -274,12 +276,13 @@ class TestPoolMembershipCooldownRotation:
             "ADA-EUR": now - 3600,
         }
 
-        ctrl._rotate_underperforming_coins()
+        await ctrl._rotate_underperforming_coins()
 
         # XRP should be rotated (cooldown expired + underperforming)
         assert "XRP-EUR" not in ctrl.monitored_coins
 
-    def test_rotated_in_coin_gets_join_time(self):
+    @pytest.mark.asyncio
+    async def test_rotated_in_coin_gets_join_time(self):
         """Newly rotated-in coin should get a pool join time."""
         ctrl = _make_controller(cooldown=1800, max_coins=3)
         ctrl.monitored_coins = ["BTC-EUR", "XRP-EUR", "ADA-EUR"]
@@ -292,7 +295,7 @@ class TestPoolMembershipCooldownRotation:
             "ADA-EUR": now - 3600,
         }
 
-        ctrl._rotate_underperforming_coins()
+        await ctrl._rotate_underperforming_coins()
 
         # New coin (SOL or DOGE) should have join time
         new_coins = set(ctrl.monitored_coins) - {"BTC-EUR", "ADA-EUR"}
