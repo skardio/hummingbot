@@ -474,6 +474,8 @@ class ExecutorOrchestrator:
         """
         Execute a list of actions.
         """
+        if isinstance(actions, CoalescedExecutorActions):
+            actions.finalize()
         for action in CoalescedExecutorActions(actions):
             self.execute_action(action)
 

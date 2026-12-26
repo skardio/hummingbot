@@ -1,4 +1,4 @@
-from typing import Optional, TypeVar
+from typing import Any, Dict, Optional, TypeVar
 
 from pydantic import BaseModel
 
@@ -30,6 +30,7 @@ class StopExecutorAction(ExecutorAction):
     executor_id: str
     keep_position: Optional[bool] = False
     early_stop_reason: Optional[EarlyStopReason] = None  # US-006: Reason for early stop
+    stop_event: Optional[Dict[str, Any]] = None
 
 
 _STOP_REASON_PRIORITY = {
@@ -60,15 +61,21 @@ _STOP_REASON_PRIORITY = {
 
 def stop_action_priority(action: StopExecutorAction) -> int:
     """Return the controller-level close priority for a stop action."""
-    reason_priority = _STOP_REASON_PRIORITY.get(action.early_stop_reason, 0)
-    return reason_priority if not action.keep_position else reason_priority - 1000
+    return _STOP_REASON_PRIORITY.get(action.early_stop_reason, 0)
+
+
+def early_stop_reason_priority(reason: Optional[EarlyStopReason]) -> int:
+    """Return the controller-level priority for an early-stop reason."""
+    return _STOP_REASON_PRIORITY.get(reason, 0)
 
 
 class CoalescedExecutorActions(list):
     """Action list that retains only the highest-priority stop per executor."""
 
-    def __init__(self, actions=()):
+    def __init__(self, actions=(), finalizer=None):
         super().__init__()
+        self._finalizer = finalizer
+        self._finalized = False
         self.extend(actions)
 
     @staticmethod
@@ -91,6 +98,28 @@ class CoalescedExecutorActions(list):
     def extend(self, actions):
         for action in actions:
             self.append(action)
+
+    def has_at_least_priority(
+        self,
+        controller_id: str,
+        executor_id: str,
+        reason: EarlyStopReason,
+    ) -> bool:
+        required = early_stop_reason_priority(reason)
+        for action in self:
+            if (
+                isinstance(action, StopExecutorAction)
+                and (action.controller_id, action.executor_id) == (controller_id, executor_id)
+                and stop_action_priority(action) >= required
+            ):
+                return True
+        return False
+
+    def finalize(self):
+        if not self._finalized:
+            self._finalized = True
+            if self._finalizer:
+                self._finalizer(list(self))
 
 
 class StoreExecutorAction(ExecutorAction):

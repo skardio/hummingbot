@@ -23,7 +23,12 @@ from hummingbot.strategy_v2.executors.position_executor.position_executor import
 from hummingbot.strategy_v2.executors.twap_executor.data_types import TWAPExecutorConfig
 from hummingbot.strategy_v2.executors.twap_executor.twap_executor import TWAPExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction, StoreExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import (
+    CoalescedExecutorActions,
+    CreateExecutorAction,
+    StopExecutorAction,
+    StoreExecutorAction,
+)
 from hummingbot.strategy_v2.models.executors import CloseType, EarlyStopReason
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo, PerformanceReport
 
@@ -151,6 +156,55 @@ class TestExecutorOrchestrator(unittest.TestCase):
             {a.executor_id for a in executed},
             {"x", "y"},
         )
+
+    def test_execute_actions_finalizes_winning_stop_telemetry_once(self):
+        self.orchestrator.execute_action = MagicMock()
+        finalizer = MagicMock()
+        actions = CoalescedExecutorActions(
+            [
+                StopExecutorAction(
+                    controller_id="test",
+                    executor_id="x",
+                    early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+                ),
+                StopExecutorAction(
+                    controller_id="test",
+                    executor_id="x",
+                    early_stop_reason=EarlyStopReason.EMERGENCY_EXIT,
+                ),
+            ],
+            finalizer=finalizer,
+        )
+
+        self.orchestrator.execute_actions(actions)
+        self.orchestrator.execute_actions(actions)
+
+        finalizer.assert_called_once()
+        self.assertEqual(
+            finalizer.call_args.args[0][0].early_stop_reason,
+            EarlyStopReason.EMERGENCY_EXIT,
+        )
+
+    def test_emergency_reason_wins_regardless_of_keep_position_flag(self):
+        self.orchestrator.execute_action = MagicMock()
+        actions = [
+            StopExecutorAction(
+                controller_id="test",
+                executor_id="x",
+                early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+            ),
+            StopExecutorAction(
+                controller_id="test",
+                executor_id="x",
+                keep_position=True,
+                early_stop_reason=EarlyStopReason.EMERGENCY_EXIT,
+            ),
+        ]
+
+        self.orchestrator.execute_actions(actions)
+
+        executed = self.orchestrator.execute_action.call_args.args[0]
+        self.assertEqual(executed.early_stop_reason, EarlyStopReason.EMERGENCY_EXIT)
 
     @patch.object(MarketsRecorder, "get_instance")
     def test_execute_actions_store_executor_inactive(self, markets_recorder_mock):

@@ -4417,7 +4417,7 @@ class MultiCoinGridController(ControllerBase):
         Returns:
             List of executor actions (create/stop)
         """
-        actions = CoalescedExecutorActions()
+        actions = CoalescedExecutorActions(finalizer=self._finalize_stop_action_events)
         self._entry_gate_tick = getattr(self, "_entry_gate_tick", 0) + 1
         self._sync_risk_state()
         self._reconcile_stale_exposure()
@@ -4571,15 +4571,24 @@ class MultiCoinGridController(ControllerBase):
             use_multi_timeframe = getattr(self.config, 'use_multi_timeframe', True)
             if self.active_coin and self.active_executor_id and use_multi_timeframe:
                 exit_reason = self.should_exit_position(self.active_coin)
-                if exit_reason and self._is_executor_actually_active() and not any(
-                    getattr(action, "executor_id", None) == self.active_executor_id
-                    for action in actions
+                emergency_reasons = {"emergency_exit", "hard_stop_exit", "stop_loss"}
+                reason = self._early_stop_reason_from_stop_reason(
+                    exit_reason, emergency=exit_reason in emergency_reasons
+                )
+                if (
+                    exit_reason
+                    and self._is_executor_actually_active()
+                    and not actions.has_at_least_priority(
+                        getattr(self.config, "id", None)
+                        or getattr(self.config, "controller_name", "multi_coin_grid"),
+                        self.active_executor_id,
+                        reason,
+                    )
                 ):
                     self.logger().critical(
                         f"🚨 PRO EXIT SYSTEM: {self.active_coin} exit triggered - reason: {exit_reason}"
                     )
                     try:
-                        emergency_reasons = {"emergency_exit", "hard_stop_exit", "stop_loss"}
                         stop_action = self._create_stop_action(
                             emergency=exit_reason in emergency_reasons,
                             stop_reason=exit_reason,
@@ -5266,9 +5275,17 @@ class MultiCoinGridController(ControllerBase):
                 self.logger().critical(
                     f"🚨 PRO EXIT SYSTEM: {self.active_coin} exit triggered - reason: {exit_reason}"
                 )
-                if self._is_executor_actually_active() and not any(
-                    getattr(action, "executor_id", None) == self.active_executor_id
-                    for action in actions
+                reason = self._early_stop_reason_from_stop_reason(exit_reason, emergency=exit_reason in {
+                    "emergency_exit", "hard_stop_exit", "stop_loss",
+                })
+                if (
+                    self._is_executor_actually_active()
+                    and not actions.has_at_least_priority(
+                        getattr(self.config, "id", None)
+                        or getattr(self.config, "controller_name", "multi_coin_grid"),
+                        self.active_executor_id,
+                        reason,
+                    )
                 ):
                     try:
                         emergency_reasons = {"emergency_exit", "hard_stop_exit", "stop_loss"}
@@ -6876,6 +6893,19 @@ class MultiCoinGridController(ControllerBase):
             parts.append(f"PAIR {pair} {max(0, remaining):.0f}s left")
         return " | ".join(parts) or "clear"
 
+    def _finalize_stop_action_events(self, actions: list) -> None:
+        """Emit deferred exit telemetry only for winning coalesced stop actions."""
+        if not self.event_logger:
+            return
+        for action in actions:
+            event = getattr(action, "stop_event", None)
+            if not isinstance(event, dict):
+                continue
+            try:
+                self.event_logger.emit_gate_denied(**event)
+            except Exception as exc:
+                self.logger().debug("Failed to emit finalized stop event: %s", exc)
+
     def _request_breaker_exit(self, actions: list) -> None:
         """Use the existing emergency path. Missing executor info never confirms an exit."""
         target = (self.active_coin, self.active_executor_id)
@@ -6886,7 +6916,12 @@ class MultiCoinGridController(ControllerBase):
             return
         if getattr(getattr(executor, "status", None), "name", None) == "SHUTTING_DOWN":
             return
-        if any(getattr(a, "executor_id", None) == self.active_executor_id for a in actions):
+        controller_id = getattr(self.config, "id", None) or getattr(
+            self.config, "controller_name", "multi_coin_grid"
+        )
+        if isinstance(actions, CoalescedExecutorActions) and actions.has_at_least_priority(
+            controller_id, self.active_executor_id, EarlyStopReason.EMERGENCY_EXIT
+        ):
             return
         stop = self._create_stop_action(emergency=True, stop_reason="circuit_breaker")
         if stop:
@@ -8091,7 +8126,8 @@ class MultiCoinGridController(ControllerBase):
                         f"🛡️  US-005 Exit Signal for {trading_pair}: {action} - {reason}"
                     )
 
-                    # Create stop action
+                    # Create stop action. Exit telemetry is finalized only for the
+                    # winning coalesced action, after all controller exit sources run.
                     from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
                     controller_id = self.config.id or getattr(
                         self.config, 'controller_name', 'multi_coin_grid'
@@ -8101,25 +8137,25 @@ class MultiCoinGridController(ControllerBase):
                         executor_id=executor_id,
                         keep_position=False,
                         early_stop_reason=self._early_stop_reason_from_stop_reason(action),
-                    )
-                    actions.append(stop_action)
-
-                    # Emit event if event logger available
-                    if self.event_logger:
-                        from multi_coin_grid_pro.core.reason_codes import ReasonCode, Stage
-                        self.event_logger.emit_gate_denied(
-                            correlation_id=f"exit_{executor_id}_{int(time.time())}",
-                            symbol=trading_pair,
-                            stage=Stage.EXECUTION,
-                            reason_code=ReasonCode.TIME_STOP if action == "TIME_STOP" else ReasonCode.STOP_LOSS if action == "STOP_LOSS" else ReasonCode.PROFIT_LOCK,
-                            reason_msg=reason,
-                            metadata={
+                        stop_event={
+                            "correlation_id": f"exit_{executor_id}_{int(time.time())}",
+                            "symbol": trading_pair,
+                            "stage": Stage.EXECUTION,
+                            "reason_code": (
+                                ReasonCode.TIME_STOP if action == "TIME_STOP"
+                                else ReasonCode.STOP_LOSS if action == "STOP_LOSS"
+                                else ReasonCode.PROFIT_LOCK
+                            ),
+                            "reason_msg": reason,
+                            "metadata": {
                                 "pnl_pct": pnl_pct,
                                 "time_held_minutes": time_held_minutes,
                                 "atr_pct": atr_pct,
                                 "action": action,
-                            }
-                        )
+                            },
+                        },
+                    )
+                    actions.append(stop_action)
 
             except Exception as e:
                 self.logger().debug(f"US-005: Error checking exit for {trading_pair}: {e}")

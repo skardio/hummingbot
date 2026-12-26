@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 from hummingbot.connector.exchange.bitget.bitget_exchange import BitgetExchange
 from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 from hummingbot.strategy_v2.models.executors import EarlyStopReason
+from multi_coin_grid_pro.core.reason_codes import ReasonCode, Stage
 from multi_coin_grid_pro.observability.console_reporter import ConsoleReporter
 from multi_coin_grid_pro.spot_bitget.controller import BitgetAPIOrderBookDataSource, SpotGridBitgetController
 from multi_coin_grid_pro.spot_bitget.volatility import isolation_check, ticker_sample
@@ -56,6 +57,7 @@ class TestBitgetController(unittest.TestCase):
             risk_limits=SimpleNamespace(max_daily_loss_pct=3),
             use_multi_timeframe=True, emergency_exit_cooldown_sec=1800,
             trend_min_change_pct=0.0015,
+            id="test", controller_name="test",
             market_regime={"btc_symbol": "BTC-USDT", "altcoin_breadth_sample_pairs": list(REFS - {"BTC-USDT"})},
         )
         c.config.get_effective_blacklist = Mock(return_value=set())
@@ -81,11 +83,16 @@ class TestBitgetController(unittest.TestCase):
         c.insufficient_balance_cooldown_seconds = 1800
         c.should_exit_position = Mock(return_value=None)
         c._add_to_blacklist = Mock()
+        c.event_logger = Mock()
         for method in ("_sync_risk_state", "_reconcile_stale_exposure", "_run_adaptive_buy_shadow",
                        "_startup_exposure_gate", "_ensure_risk_reference", "_is_executor_actually_active"):
             setattr(c, method, Mock(return_value=True))
         c._check_professional_exit_signals = Mock(return_value=[])
-        c._create_stop_action = Mock(return_value=SimpleNamespace(executor_id="x"))
+        c._create_stop_action = Mock(return_value=StopExecutorAction(
+            controller_id="test",
+            executor_id="x",
+            early_stop_reason=EarlyStopReason.EMERGENCY_EXIT,
+        ))
 
     def feed(self, price, now, rows=None):
         self.now = now
@@ -155,10 +162,18 @@ class TestBitgetController(unittest.TestCase):
     def test_rise_at_threshold_and_no_double_stop(self):
         self.prime()
         self.feed(105, 1030)
-        stop = SimpleNamespace(executor_id="x")
+        stop = StopExecutorAction(
+            controller_id="test",
+            executor_id="x",
+            early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+        )
         self.c._check_professional_exit_signals.return_value = [stop]
-        self.assertEqual(self.c.determine_executor_actions(), [stop])
-        self.c._create_stop_action.assert_not_called()
+        actions = self.c.determine_executor_actions()
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].early_stop_reason, EarlyStopReason.EMERGENCY_EXIT)
+        self.c._create_stop_action.assert_called_once_with(
+            emergency=True, stop_reason="circuit_breaker"
+        )
         self.assertEqual(self.c._blocked_pairs(), {PAIR})
 
     def test_global_preserved(self):
@@ -237,7 +252,11 @@ class TestBitgetController(unittest.TestCase):
 
     def test_empty_pool_reaches_legacy_emergency_exit_without_duplicate_stop(self):
         c = self.c
-        emergency_stop = SimpleNamespace(executor_id="x")
+        emergency_stop = StopExecutorAction(
+            controller_id="test",
+            executor_id="x",
+            early_stop_reason=EarlyStopReason.EMERGENCY_EXIT,
+        )
         c.monitored_coins = []
         c.trend_calculator.trends = {PAIR: Mock()}
         c._check_professional_exit_signals = Mock(return_value=[])
@@ -272,6 +291,14 @@ class TestBitgetController(unittest.TestCase):
             controller_id="test",
             executor_id="x",
             early_stop_reason=EarlyStopReason.PROFIT_LOCK,
+            stop_event={
+                "correlation_id": "profit-x",
+                "symbol": PAIR,
+                "stage": Stage.EXECUTION,
+                "reason_code": ReasonCode.PROFIT_LOCK,
+                "reason_msg": "profit lock",
+                "metadata": {},
+            },
         )
         emergency_stop = StopExecutorAction(
             controller_id="test",
@@ -293,6 +320,10 @@ class TestBitgetController(unittest.TestCase):
             c.config.get_effective_blacklist.return_value = {PAIR}
         elif source == "circuit_breaker":
             c.circuit_breaker_active = True
+        elif source == "pair_breaker":
+            c._pending_pair_exit = (PAIR, "x")
+        elif source == "legacy_exit":
+            pass
         elif source == "api_error_pause":
             c.api_error_paused = True
             c.api_error_paused_at = self.now
@@ -303,7 +334,7 @@ class TestBitgetController(unittest.TestCase):
 
     def test_exit_sources_coalesce_to_one_highest_priority_stop(self):
         for empty_pool in (False, True):
-            for source in ("blacklist", "circuit_breaker", "api_error_pause"):
+            for source in ("blacklist", "circuit_breaker", "pair_breaker", "api_error_pause"):
                 with self.subTest(source=source, empty_pool=empty_pool):
                     self.setUp()
                     c = self._prepare_stop_combination(source, empty_pool)
@@ -317,6 +348,64 @@ class TestBitgetController(unittest.TestCase):
                         stops[0].early_stop_reason,
                         EarlyStopReason.EMERGENCY_EXIT,
                     )
+                    if source == "pair_breaker":
+                        c._create_stop_action.assert_called_once_with(
+                            emergency=True, stop_reason="circuit_breaker"
+                        )
+                    actions.finalize()
+                    self.assertNotIn(
+                        ReasonCode.PROFIT_LOCK,
+                        [call.kwargs["reason_code"] for call in c.event_logger.emit_gate_denied.call_args_list],
+                    )
+
+    def test_winning_profit_lock_event_is_emitted_once(self):
+        c = self._prepare_stop_combination("legacy_exit", False)
+        actions = c.determine_executor_actions()
+        stops = [a for a in actions if isinstance(a, StopExecutorAction)]
+
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0].early_stop_reason, EarlyStopReason.PROFIT_LOCK)
+        actions.finalize()
+        c.event_logger.emit_gate_denied.assert_called_once()
+        actions.finalize()
+        c.event_logger.emit_gate_denied.assert_called_once()
+
+    def test_legacy_emergency_coalesces_after_profit_lock_in_filled_pool(self):
+        c = self._prepare_stop_combination("legacy_exit", False)
+        c.should_exit_position = Mock(return_value="emergency_exit")
+        c._get_current_max_slots = Mock(return_value=3)
+        c._purge_expired_blacklist = Mock()
+        c.risk_manager.coins_in_exit_cooldown = Mock(return_value={})
+        c.trend_calculator.get_top_n_coins = Mock(return_value=[])
+        c.trend_calculator._debug_info = {
+            "sufficient": 0,
+            "total": 0,
+            "best": None,
+            "top_10": [],
+            "all_count": 0,
+            "min_trend": 0.0015,
+        }
+        c._build_orderbook_config = Mock(return_value={})
+        c._build_atr_selection_config = Mock(return_value=None)
+        c._get_trade_direction_for_discovery = Mock(return_value="long")
+        c.grid_suitability_scorer = None
+        c._last_detected_regime = "BULL"
+        c._log_momentum_candidates_detect_only = Mock()
+        c._prefetch_orderbooks_shadow = Mock()
+        c.pick_first_inactive = Mock(return_value=None)
+        c._log_entry_decision = Mock()
+        c._update_idle_mode_after_no_edge = Mock()
+        c._last_smart_entry_trace = None
+
+        actions = c.determine_executor_actions()
+        stops = [a for a in actions if isinstance(a, StopExecutorAction)]
+
+        c.should_exit_position.assert_called_once_with(PAIR)
+        self.assertEqual(len(stops), 1)
+        c._create_stop_action.assert_called_once()
+        self.assertEqual(stops[0].early_stop_reason, EarlyStopReason.EMERGENCY_EXIT)
+        c.risk_manager.note_exit.assert_called_once()
+        c._add_to_blacklist.assert_called_once()
 
     def test_stop_coalescing_keeps_different_executors_independent(self):
         c = self._prepare_stop_combination("circuit_breaker", False)
