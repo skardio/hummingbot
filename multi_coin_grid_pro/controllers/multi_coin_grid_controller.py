@@ -74,6 +74,7 @@ from multi_coin_grid_pro.filters import CandleIndicators, SmartEntryConfig, Smar
 
 # Story 6 Part 2: Momentum Indicators
 from multi_coin_grid_pro.indicators.momentum_indicators import MomentumIndicatorService
+from multi_coin_grid_pro.logic.bitget_depth import book_time_ms, capped_quote, check_book
 from multi_coin_grid_pro.logic.coin_selector import CoinSelector
 from multi_coin_grid_pro.logic.exit_safety import (
     fee_aware_exit_decision,
@@ -3821,25 +3822,28 @@ class MultiCoinGridController(ControllerBase):
 
                 # US-008: Update staleness timestamps for all coins that have fresh data
                 if self.staleness_guard:
-                    for symbol in self.monitored_coins:
-                        trend = self.trend_calculator.get_trend(symbol)
-                        if trend and trend.current_price and trend.current_price > 0:
-                            # Update price timestamp
-                            self.staleness_guard.update_price(symbol, float(trend.current_price))
-                        # Update orderbook timestamp if orderbook is available
-                        if self.connector and hasattr(self.connector, 'get_order_book'):
-                            try:
-                                ob = self.connector.get_order_book(trading_pair=symbol)
-                                if ob and hasattr(ob, 'snapshot') and ob.snapshot:
-                                    bids, asks = ob.snapshot
-                                    if bids is not None and asks is not None:
-                                        # Check if orderbook has data
-                                        has_bids = (hasattr(bids, '__len__') and len(bids) > 0) or (hasattr(bids, 'empty') and not bids.empty)
-                                        has_asks = (hasattr(asks, '__len__') and len(asks) > 0) or (hasattr(asks, 'empty') and not asks.empty)
-                                        if has_bids and has_asks:
-                                            self.staleness_guard.update_orderbook(symbol)
-                            except Exception as e:
-                                self.logger().debug(f"Staleness guard orderbook check failed for {symbol}: {e}")
+                    if self._bitget_live_depth() is True:
+                        self._sync_bitget_freshness()
+                    else:
+                        for symbol in self.monitored_coins:
+                            trend = self.trend_calculator.get_trend(symbol)
+                            if trend and trend.current_price and trend.current_price > 0:
+                                # Update price timestamp
+                                self.staleness_guard.update_price(symbol, float(trend.current_price))
+                            # Update orderbook timestamp if orderbook is available
+                            if self.connector and hasattr(self.connector, 'get_order_book'):
+                                try:
+                                    ob = self.connector.get_order_book(trading_pair=symbol)
+                                    if ob and hasattr(ob, 'snapshot') and ob.snapshot:
+                                        bids, asks = ob.snapshot
+                                        if bids is not None and asks is not None:
+                                            # Check if orderbook has data
+                                            has_bids = (hasattr(bids, '__len__') and len(bids) > 0) or (hasattr(bids, 'empty') and not bids.empty)
+                                            has_asks = (hasattr(asks, '__len__') and len(asks) > 0) or (hasattr(asks, 'empty') and not asks.empty)
+                                            if has_bids and has_asks:
+                                                self.staleness_guard.update_orderbook(symbol)
+                                except Exception as e:
+                                    self.logger().debug(f"Staleness guard orderbook check failed for {symbol}: {e}")
             except Exception as e:
                 self.logger().error(f"❌ Error updating trends: {e}")
                 import traceback
@@ -10290,6 +10294,79 @@ class MultiCoinGridController(ControllerBase):
         else:
             return True  # Both filters disabled - allow entry
 
+    def _live_bitget_spot(self) -> bool:
+        return (getattr(self.config, "connector_name", None) == "bitget"
+                and getattr(self.config, "quote_asset", None) == "USDT"
+                and getattr(self.config, "paper_trading", True) is False)
+
+    def _bitget_live_depth(self) -> bool:
+        cfg = getattr(self.config, "orderbook_liquidity", None)
+        return bool(self._live_bitget_spot() and cfg and cfg.get("enabled") and cfg.get("mode") == "live")
+
+    def _sync_bitget_freshness(self) -> None:
+        # A partial response, cache read or historical candle must never reset either clock.
+        try:
+            batch = self.connector.spot_ticker_batch()
+        except Exception as exc:
+            self.logger().debug("[FRESHNESS] ticker batch unavailable: %s", exc)
+            batch = {}
+        for symbol in self.monitored_coins:
+            self.staleness_guard.clear_pair(symbol)
+            try:
+                trend = self.trend_calculator.get_trend(symbol)
+                last, ts = batch[symbol.replace("-", "")]
+                value = float(last)
+                if math.isfinite(value) and value > 0 and trend and float(trend.current_price) == value:
+                    self.staleness_guard.update_price(symbol, value, source_ms=int(str(ts)))
+            except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+                self.logger().debug("[FRESHNESS] missing or invalid ticker for %s", symbol)
+            try:
+                book = self.connector.get_order_book(symbol)
+                self.staleness_guard.update_orderbook(symbol, source_ms=book_time_ms(book))
+            except Exception as exc:
+                self.logger().debug("[FRESHNESS] %s missing book timestamp: %s", symbol, exc)
+
+    def _book_allows_candidate(self, symbol: str, policy: dict) -> bool:
+        # Discovery must still reach SmartEntry's subscription / initial-snapshot retry.
+        if not self._has_orderbook_subscription(symbol):
+            return True
+        try:
+            check_book(self.connector, symbol, policy, policy["order_size"])
+            return True
+        except Exception as exc:
+            self.logger().debug("[DEPTH] %s deferred at ranking: %s", symbol, exc)
+            return False
+
+    def _approve_grid_book(self, grid_config: GridExecutorConfig) -> bool:
+        if not self._bitget_live_depth():
+            return True
+        symbol = grid_config.trading_pair
+        try:
+            from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
+
+            if self.staleness_guard:
+                freshness = self.staleness_guard.is_data_fresh(symbol, require_price=True, require_orderbook=False)
+                if not freshness.is_fresh:
+                    self._record_entry_reject(freshness.reason.value)
+                    self.logger().debug("[ENTRY_REJECTED] %s %s", symbol, freshness.details)
+                    return False
+            cfg = self._build_orderbook_config()
+            policy = {k: cfg[k] for k in ("depth_levels", "depth_pct_range", "min_depth_multiplier", "max_age_ms")}
+            rules = self.connector.trading_rules[symbol]
+
+            def planned_quote(mid):
+                count, quote, _ = GridExecutor.level_sizing(grid_config, rules, mid)
+                return capped_quote(count, quote, grid_config.max_executed_open_orders)
+
+            check_book(self.connector, symbol, policy, planned_quote)
+            grid_config.custom_info["bitget_live_depth"] = policy
+            return True
+        except Exception as exc:
+            self._record_entry_reject("BITGET_BOOK_REJECTED")
+            if should_log(f"bitget_book_reject_{symbol}", interval_sec=60):
+                self.logger().warning("[ENTRY_REJECTED] pair=%s reason=BITGET_BOOK_REJECTED detail=%s", symbol, exc)
+            return False
+
     def _build_orderbook_config(self) -> Optional[dict]:
         """
         Build orderbook depth config for TrendCalculator filtering.
@@ -10352,6 +10429,12 @@ class MultiCoinGridController(ControllerBase):
             'min_depth_multiplier': multiplier,  # Phase 4: Regime-adjusted
             'order_size': self.config.total_amount_quote,  # Use position size as order size
         }
+
+        if self._bitget_live_depth() is True:
+            # Only a lower bound during ranking. The full sized check precedes all grid actions.
+            config.update(order_size=self.config.min_order_amount_quote,
+                          max_age_ms=self.config.max_orderbook_age_ms,
+                          live_book_filter=self._book_allows_candidate)
 
         self.logger().info(f"🔧 DEBUG: Built orderbook config: mode={config['mode']}, order_size={config['order_size']}, multiplier={config['min_depth_multiplier']}")
         return config
@@ -11755,6 +11838,9 @@ class MultiCoinGridController(ControllerBase):
         Returns:
             True if depth is sufficient, False if thin book
         """
+        if self._bitget_live_depth():
+            # Before allocation we only know the minimum. Never size depth from equity.
+            return self._book_allows_candidate(symbol, self._build_orderbook_config())
         try:
             # Get depth multiplier from config
             min_depth_multiplier = getattr(self.config, 'min_depth_multiplier', 3.0)
@@ -13218,6 +13304,10 @@ class MultiCoinGridController(ControllerBase):
                 "configured_buy_cap": executor_open_order_cap,
             }
         )
+
+        # Primary, fallback and additional slots converge here before any creation side effects.
+        if not self._approve_grid_book(grid_config):
+            return None
 
         # Ensure controller_id is set (fallback to controller_name if id is None)
         controller_id = self.config.id

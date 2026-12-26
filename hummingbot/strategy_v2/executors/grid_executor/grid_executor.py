@@ -24,6 +24,7 @@ from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecut
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, EarlyStopReason, TrackedOrder
 from hummingbot.strategy_v2.utils.distributions import Distributions
+from multi_coin_grid_pro.logic.bitget_depth import capped_quote, check_book
 from multi_coin_grid_pro.logic.exit_safety import fee_aware_exit_decision, realized_net_pnl
 
 # Generic, asynchronous decision telemetry (optional and fail-open).
@@ -778,6 +779,56 @@ class GridExecutor(ExecutorBase):
                 self.stop()
             return None
 
+    @staticmethod
+    def level_sizing(config: GridExecutorConfig, rules, price: Decimal) -> Tuple[int, Decimal, Decimal]:
+        """One calculation for preview and execution, including exchange increments."""
+        # Get minimum notional and base amount increment from trading rules
+        min_notional = max(
+            config.min_order_amount_quote,
+            rules.min_notional_size
+        )
+        min_base_increment = rules.min_base_amount_increment
+        # Add safety margin to minimum notional to account for price movements and quantization
+        min_notional_with_margin = min_notional * Decimal("1.05")  # 5% margin for safety
+        # Calculate minimum base amount that satisfies both min_notional and quantization
+        min_base_amount = max(
+            min_notional_with_margin / price,  # Minimum from notional requirement
+            min_base_increment * Decimal(str(math.ceil(float(min_notional) / float(min_base_increment * price))))
+        )
+        # Quantize the minimum base amount
+        min_base_amount = Decimal(
+            str(math.ceil(float(min_base_amount) / float(min_base_increment)))) * min_base_increment
+        # Verify the quantized amount meets minimum notional
+        min_quote_amount = min_base_amount * price
+        # Calculate grid range and minimum step size
+        grid_range = (config.end_price - config.start_price) / config.start_price
+        min_step_size = max(
+            config.min_spread_between_orders,
+            rules.min_price_increment / price
+        )
+        # Calculate maximum possible levels based on total amount
+        max_possible_levels = int(config.total_amount_quote / min_quote_amount)
+        if max_possible_levels == 0:
+            # If we can't even create one level, create a single level with minimum amount
+            n_levels = 1
+            quote_amount_per_level = min_quote_amount
+        else:
+            # Calculate optimal number of levels
+            max_levels_by_step = int(grid_range / min_step_size)
+            n_levels = min(max_possible_levels, max_levels_by_step)
+            # Calculate quote amount per level ensuring it meets minimum after quantization
+            base_amount_per_level = max(
+                min_base_amount,
+                Decimal(str(math.floor(float(config.total_amount_quote / (price * n_levels)) /
+                                       float(min_base_increment)))) * min_base_increment
+            )
+            quote_amount_per_level = base_amount_per_level * price
+            # Adjust number of levels if total amount would be exceeded
+            n_levels = min(n_levels, int(float(config.total_amount_quote) / float(quote_amount_per_level)))
+        # Ensure we have at least one level
+        n_levels = max(1, n_levels)
+        return n_levels, quote_amount_per_level, grid_range
+
     def _generate_grid_levels(self):
         grid_levels = []
         # Try to get current price, with fallback for paper trading when order book doesn't exist
@@ -823,51 +874,7 @@ class GridExecutor(ExecutorBase):
 
         reference_price_for_logging = price
 
-        # Get minimum notional and base amount increment from trading rules
-        min_notional = max(
-            self.config.min_order_amount_quote,
-            self.trading_rules.min_notional_size
-        )
-        min_base_increment = self.trading_rules.min_base_amount_increment
-        # Add safety margin to minimum notional to account for price movements and quantization
-        min_notional_with_margin = min_notional * Decimal("1.05")  # 20% margin for safety
-        # Calculate minimum base amount that satisfies both min_notional and quantization
-        min_base_amount = max(
-            min_notional_with_margin / price,  # Minimum from notional requirement
-            min_base_increment * Decimal(str(math.ceil(float(min_notional) / float(min_base_increment * price))))
-        )
-        # Quantize the minimum base amount
-        min_base_amount = Decimal(
-            str(math.ceil(float(min_base_amount) / float(min_base_increment)))) * min_base_increment
-        # Verify the quantized amount meets minimum notional
-        min_quote_amount = min_base_amount * price
-        # Calculate grid range and minimum step size
-        grid_range = (self.config.end_price - self.config.start_price) / self.config.start_price
-        min_step_size = max(
-            self.config.min_spread_between_orders,
-            self.trading_rules.min_price_increment / price
-        )
-        # Calculate maximum possible levels based on total amount
-        max_possible_levels = int(self.config.total_amount_quote / min_quote_amount)
-        if max_possible_levels == 0:
-            # If we can't even create one level, create a single level with minimum amount
-            n_levels = 1
-            quote_amount_per_level = min_quote_amount
-        else:
-            # Calculate optimal number of levels
-            max_levels_by_step = int(grid_range / min_step_size)
-            n_levels = min(max_possible_levels, max_levels_by_step)
-            # Calculate quote amount per level ensuring it meets minimum after quantization
-            base_amount_per_level = max(
-                min_base_amount,
-                Decimal(str(math.floor(float(self.config.total_amount_quote / (price * n_levels)) /
-                                       float(min_base_increment)))) * min_base_increment
-            )
-            quote_amount_per_level = base_amount_per_level * price
-            # Adjust number of levels if total amount would be exceeded
-            n_levels = min(n_levels, int(float(self.config.total_amount_quote) / float(quote_amount_per_level)))
-        # Ensure we have at least one level
-        n_levels = max(1, n_levels)
+        n_levels, quote_amount_per_level, grid_range = self.level_sizing(self.config, self.trading_rules, price)
         # Generate price levels with even distribution
         if n_levels > 1:
             level_prices = Distributions.linear(n_levels, float(self.config.start_price), float(self.config.end_price))
@@ -2768,6 +2775,26 @@ class GridExecutor(ExecutorBase):
                 order_amount=order_amount,
             )
 
+    def _buy_book_ready(self, level) -> bool:
+        if self.config.connector_name != "bitget" or level.side != TradeType.BUY:
+            return True
+        info = getattr(self.config, "custom_info", None)
+        if not isinstance(info, dict) or "bitget_live_depth" not in info:
+            return True
+        try:
+            def exposure(mid):
+                amount = max(item.amount_quote for item in self.grid_levels)
+                plan = capped_quote(len(self.grid_levels), amount, self._configured_open_order_cap())
+                return max(plan, self.position_size_base * mid + level.amount_quote)
+
+            check_book(self.connectors["bitget"], self.config.trading_pair, info["bitget_live_depth"], exposure)
+            return True
+        except Exception as exc:
+            if not HAS_LOG_THROTTLE or should_log(f"book_defer_{self.config.id}", interval_sec=60):
+                self.logger().warning("[BUY_DEFERRED] pair=%s reason=BITGET_BOOK_REJECTED detail=%s",
+                                      self.config.trading_pair, exc)
+            return False
+
     def adjust_and_place_open_order(self, level: GridLevel):
         """
         This method is responsible for adjusting the open order and placing it.
@@ -2775,6 +2802,9 @@ class GridExecutor(ExecutorBase):
         :param level: The level to adjust and place the open order.
         :return: None
         """
+        # Check before candidate construction, which itself requires a usable book.
+        if not self._buy_book_ready(level):
+            return
         order_candidate = self._get_open_order_candidate(level)
         self.adjust_order_candidates(self.config.connector_name, [order_candidate])
         quantized_price = self.connectors[self.config.connector_name].quantize_order_price(

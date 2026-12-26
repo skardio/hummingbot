@@ -85,7 +85,7 @@ class StalenessGuard:
             f"enabled={enabled}"
         )
 
-    def update_price(self, symbol: str, price: float) -> None:
+    def update_price(self, symbol: str, price: float, *, source_ms: Optional[int] = None) -> None:
         """
         Record a price update for a trading pair.
 
@@ -94,17 +94,29 @@ class StalenessGuard:
             price: Current price
         """
         now = time.time()
+        if source_ms is not None:
+            if type(source_ms) is not int or source_ms <= 0 or source_ms > now * 1000:
+                self._last_price_update.pop(symbol, None)
+                self._last_prices.pop(symbol, None)
+                return
+            now = source_ms / 1000
         self._last_price_update[symbol] = now
         self._last_prices[symbol] = price
 
-    def update_orderbook(self, symbol: str) -> None:
+    def update_orderbook(self, symbol: str, *, source_ms: Optional[int] = None) -> None:
         """
         Record an orderbook update for a trading pair.
 
         Args:
             symbol: Trading pair (e.g., "BTC-USDT")
         """
-        self._last_orderbook_update[symbol] = time.time()
+        now = time.time()
+        if source_ms is not None:
+            if type(source_ms) is not int or source_ms <= 0 or source_ms > now * 1000:
+                self._last_orderbook_update.pop(symbol, None)
+                return
+            now = source_ms / 1000
+        self._last_orderbook_update[symbol] = now
 
     def get_price_age_ms(self, symbol: str) -> Optional[float]:
         """

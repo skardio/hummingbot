@@ -1486,6 +1486,11 @@ class TrendCalculator:
             if not trend.has_sufficient_data:
                 continue
 
+            live_filter = (orderbook_config or {}).get("live_book_filter")
+            if live_filter is not None and not live_filter(symbol, orderbook_config):
+                depth_filtered_count += 1
+                continue
+
             # DEPTH PRE-FILTER (Phase 1 + Shadow Mode Support)
             if depth_filtering_enabled or shadow_mode:
                 try:
@@ -1577,7 +1582,7 @@ class TrendCalculator:
             self._debug_info['all_count'] = 0
 
         # Log depth filtering stats
-        if depth_filtering_enabled and depth_filtered_count > 0:
+        if depth_filtered_count > 0:
             logger.info(
                 f"🔍 Depth filtering: {depth_filtered_count} coins filtered out "
                 f"({len(all_trends)} liquid coins remain)"
@@ -1732,6 +1737,11 @@ class TrendCalculator:
 
             # Skip coins without sufficient data
             if not trend.has_sufficient_data:
+                continue
+
+            live_filter = (orderbook_config or {}).get("live_book_filter")
+            if live_filter is not None and not live_filter(symbol, orderbook_config):
+                depth_filtered_count += 1
                 continue
 
             # DEPTH PRE-FILTER (Phase 1 + Shadow Mode Support)
@@ -1950,7 +1960,7 @@ class TrendCalculator:
         top_n = qualifying_coins[:n]
 
         # Log depth filtering stats
-        if depth_filtering_enabled and depth_filtered_count > 0:
+        if depth_filtered_count > 0:
             logger.info(
                 f"🔍 Depth filtering: {depth_filtered_count} coins filtered out "
                 f"({len(qualifying_coins)} liquid coins remain)"
@@ -1971,7 +1981,7 @@ class TrendCalculator:
             'min_trend': min_trend_pct,
             'all_count': len(qualifying_coins),
             'top_10': all_coins[:10],  # Use ALL coins (not just qualifying) for fallback
-            'depth_filtered': depth_filtered_count if depth_filtering_enabled else 0
+            'depth_filtered': depth_filtered_count
         }
 
         # Add 'best' key if we have qualifying coins (for controller compatibility)
