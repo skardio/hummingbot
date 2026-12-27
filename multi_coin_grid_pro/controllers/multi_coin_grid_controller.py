@@ -3423,11 +3423,10 @@ class MultiCoinGridController(ControllerBase):
                             try:
                                 # Build orderbook config for early filtering (if enabled)
                                 orderbook_config = self._build_orderbook_config()
-                                await self.trend_calculator.update_all_trends_v2(
-                                    self.monitored_coins,
-                                    orderbook_config=orderbook_config
+                                await self._update_grid_and_macro_trend_prices(
+                                    load_history=True,
+                                    orderbook_config=orderbook_config,
                                 )
-                                await self._ensure_regime_macro_trends(load_history=True, update_prices=True)
                                 self.logger().info("✅ Real-time prices added - dataset is now complete!")
                             except Exception as update_error:
                                 self.logger().warning(f"⚠️  Failed to add real-time prices: {update_error}")
@@ -3735,11 +3734,10 @@ class MultiCoinGridController(ControllerBase):
                             try:
                                 # Build orderbook config for early filtering (if enabled)
                                 orderbook_config = self._build_orderbook_config()
-                                await self.trend_calculator.update_all_trends_v2(
-                                    self.monitored_coins,
-                                    orderbook_config=orderbook_config
+                                await self._update_grid_and_macro_trend_prices(
+                                    load_history=True,
+                                    orderbook_config=orderbook_config,
                                 )
-                                await self._ensure_regime_macro_trends(load_history=True, update_prices=True)
                                 self.logger().info("✅ Real-time prices added - dataset is now complete!")
                             except Exception as update_error:
                                 self.logger().warning(f"⚠️  Failed to add real-time prices: {update_error}")
@@ -3859,11 +3857,10 @@ class MultiCoinGridController(ControllerBase):
             try:
                 # Build orderbook config for early filtering (if enabled)
                 orderbook_config = self._build_orderbook_config()
-                await self.trend_calculator.update_all_trends_v2(
-                    self.monitored_coins,
-                    orderbook_config=orderbook_config
+                await self._update_grid_and_macro_trend_prices(
+                    load_history=True,
+                    orderbook_config=orderbook_config,
                 )
-                await self._ensure_regime_macro_trends(load_history=True, update_prices=True)
                 self._last_trend_update = time.time()
 
                 # US-008: Update staleness timestamps for all coins that have fresh data
@@ -10687,6 +10684,36 @@ class MultiCoinGridController(ControllerBase):
         if trend is not None:
             return trend
         return getattr(self, "_regime_macro_trends", {}).get(pair)
+
+    async def _update_grid_and_macro_trend_prices(
+        self,
+        load_history: bool,
+        orderbook_config: Optional[dict],
+    ) -> None:
+        """Use one Bitget ticker batch for grid and macro price updates."""
+        if self._bitget_live_depth() is not True:
+            await self.trend_calculator.update_all_trends_v2(
+                self.monitored_coins,
+                orderbook_config=orderbook_config,
+            )
+            await self._ensure_regime_macro_trends(
+                load_history=load_history,
+                update_prices=True,
+            )
+            return
+
+        await self._ensure_regime_macro_trends(
+            load_history=load_history,
+            update_prices=False,
+        )
+        symbols = list(dict.fromkeys(
+            list(self.monitored_coins) + sorted(self._regime_macro_pairs())
+        ))
+        await self.trend_calculator.update_all_trends_v2(
+            symbols,
+            orderbook_config=orderbook_config,
+        )
+        self._cache_regime_macro_trends(remove_from_grid_trends=True)
 
     def _cache_regime_macro_trends(self, remove_from_grid_trends: bool = True) -> None:
         if not self.trend_calculator:

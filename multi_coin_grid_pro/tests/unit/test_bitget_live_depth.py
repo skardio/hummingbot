@@ -2,7 +2,9 @@
 import unittest
 from decimal import Decimal as D
 from types import MethodType, SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
 
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.order_book_row import OrderBookRow
@@ -21,6 +23,152 @@ def bind(obj, cls, names):
     for name in names.split():
         setattr(obj, name, MethodType(getattr(cls, name), obj))
     return obj
+
+
+@pytest.mark.asyncio
+async def test_periodic_bitget_refresh_uses_one_price_batch_for_grid_and_macro_pairs():
+    now = NOW
+    first_batch = {
+        "DOGEUSDT": ("1.000", str(STAMP)),
+        "BGBUSDT": ("0.500", str(STAMP)),
+        "BTCUSDT": ("90000", str(STAMP)),
+    }
+    second_batch = {
+        "DOGEUSDT": ("1.001", str(STAMP + 1000)),
+        "BGBUSDT": ("0.500", str(STAMP)),
+        "BTCUSDT": ("90010", str(STAMP + 1000)),
+    }
+    exchange = Mock()
+    exchange.spot_ticker_batch.side_effect = lambda: dict(exchange._batch)
+    exchange._batch = first_batch
+    exchange.get_order_book.return_value = NS(
+        snapshot_uid=STAMP,
+        last_diff_uid=0,
+        bid_entries=lambda: iter([OrderBookRow(0.9, 1, STAMP)]),
+        ask_entries=lambda: iter([OrderBookRow(1.1, 1, STAMP)]),
+    )
+    trends = {
+        "DOGE-USDT": NS(current_price=D("1.000")),
+        "BGB-USDT": NS(current_price=D("0.500")),
+        "BTC-USDT": NS(current_price=D("90000")),
+    }
+    trend_calculator = Mock()
+    trend_calculator.get_trend.side_effect = lambda symbol: trends.get(symbol)
+    trend_calculator.trends = trends
+
+    async def update_trends(symbols, orderbook_config=None):
+        assert "DOGE-USDT" in symbols and "BGB-USDT" in symbols
+        exchange._batch = first_batch
+        trends["DOGE-USDT"].current_price = D("1.000")
+        trends["BGB-USDT"].current_price = D("0.500")
+
+    trend_calculator.update_all_trends_v2 = AsyncMock(side_effect=update_trends)
+    controller = NS()
+    controller.logger = Mock(return_value=Mock())
+    controller.connector = exchange
+    controller.monitored_coins = ["DOGE-USDT", "BGB-USDT"]
+    controller.all_available_pairs = ["DOGE-USDT", "BGB-USDT"]
+    controller.config = NS(
+        connector_name="bitget",
+        quote_asset="USDT",
+        manual_trading_pairs=["DOGE-USDT", "BGB-USDT"],
+        price_update_interval=30,
+    )
+    controller.trend_calculator = trend_calculator
+    controller.staleness_guard = StalenessGuard(
+        max_price_age_ms=35000,
+        max_orderbook_age_ms=60000,
+    )
+    controller.coin_discovery_refresh_interval = 0
+    controller._last_coin_discovery = now
+    controller._last_trend_update = 0
+    controller._last_processed_data_timestamp = 0
+    controller.market_data_provider = NS()
+    controller._build_orderbook_config = Mock(return_value=None)
+    controller._bitget_live_depth = Mock(return_value=True)
+    controller._ensure_historical_data_loaded = AsyncMock()
+    controller._regime_macro_pairs = Mock(return_value={"BTC-USDT"})
+    controller._cache_regime_macro_trends = Mock()
+
+    async def ensure_macro(load_history=False, update_prices=True):
+        if update_prices:
+            exchange._batch = second_batch
+            trends["BTC-USDT"].current_price = D("90010")
+
+    controller._ensure_regime_macro_trends = AsyncMock(side_effect=ensure_macro)
+    for name in (
+        "update_processed_data _sync_bitget_freshness _update_grid_and_macro_trend_prices"
+    ).split():
+        setattr(controller, name, MethodType(
+            getattr(MultiCoinGridController, name), controller
+        ))
+
+    with patch(
+        "multi_coin_grid_pro.controllers.multi_coin_grid_controller.time.time",
+        return_value=now,
+    ), patch(
+        "multi_coin_grid_pro.utils.staleness_guard.time.time",
+        return_value=now,
+    ):
+        await controller.update_processed_data()
+        assert controller.staleness_guard.get_price_age_ms("DOGE-USDT") == 0
+        assert controller.staleness_guard.get_price_age_ms("BGB-USDT") == 0
+    trend_calculator.update_all_trends_v2.assert_awaited_once()
+    controller._ensure_regime_macro_trends.assert_awaited_once_with(
+        load_history=True,
+        update_prices=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_combined_bitget_refresh_preserves_partial_response_fail_closed():
+    controller = NS()
+    controller._bitget_live_depth = Mock(return_value=True)
+    controller.monitored_coins = ["DOGE-USDT", "BGB-USDT"]
+    controller._regime_macro_pairs = Mock(return_value={"BTC-USDT"})
+    controller._ensure_regime_macro_trends = AsyncMock()
+    controller._cache_regime_macro_trends = Mock()
+    controller.trend_calculator = Mock()
+    controller.trend_calculator.update_all_trends_v2 = AsyncMock()
+    controller._update_grid_and_macro_trend_prices = MethodType(
+        MultiCoinGridController._update_grid_and_macro_trend_prices,
+        controller,
+    )
+
+    await controller._update_grid_and_macro_trend_prices(True, None)
+
+    controller.trend_calculator.update_all_trends_v2.assert_awaited_once_with(
+        ["DOGE-USDT", "BGB-USDT", "BTC-USDT"],
+        orderbook_config=None,
+    )
+    controller._cache_regime_macro_trends.assert_called_once_with(
+        remove_from_grid_trends=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_bitget_refresh_keeps_separate_existing_macro_route():
+    controller = NS()
+    controller._bitget_live_depth = Mock(return_value=False)
+    controller.monitored_coins = ["ADA-EUR"]
+    controller.trend_calculator = Mock()
+    controller.trend_calculator.update_all_trends_v2 = AsyncMock()
+    controller._ensure_regime_macro_trends = AsyncMock()
+    controller._update_grid_and_macro_trend_prices = MethodType(
+        MultiCoinGridController._update_grid_and_macro_trend_prices,
+        controller,
+    )
+
+    await controller._update_grid_and_macro_trend_prices(True, {"enabled": True})
+
+    controller.trend_calculator.update_all_trends_v2.assert_awaited_once_with(
+        ["ADA-EUR"],
+        orderbook_config={"enabled": True},
+    )
+    controller._ensure_regime_macro_trends.assert_awaited_once_with(
+        load_history=True,
+        update_prices=True,
+    )
 
 
 class TestBitgetLiveDepth(unittest.TestCase):
@@ -90,6 +238,25 @@ class TestBitgetLiveDepth(unittest.TestCase):
         ctrl._sync_bitget_freshness()
         self.assertIsNone(ctrl.staleness_guard.get_orderbook_age_ms(PAIR))
         self.assertEqual(ctrl.staleness_guard.get_price_age_ms(PAIR), 0)
+
+    def test_partial_batch_keeps_valid_symbol_and_blocks_missing_symbol(self):
+        ctrl = self.controller
+        ctrl.monitored_coins = ["DOGE-USDT", "BGB-USDT"]
+        ctrl.staleness_guard = StalenessGuard(
+            max_price_age_ms=35000,
+            max_orderbook_age_ms=60000,
+        )
+        ctrl.trend_calculator = Mock()
+        ctrl.trend_calculator.get_trend.side_effect = (
+            lambda symbol: NS(current_price=D("1") if symbol == "DOGE-USDT" else D("0.5"))
+        )
+        self.exchange.spot_ticker_batch.return_value = {
+            "BGBUSDT": ("0.5", str(STAMP)),
+        }
+        with patch("multi_coin_grid_pro.utils.staleness_guard.time.time", return_value=NOW):
+            ctrl._sync_bitget_freshness()
+            self.assertIsNone(ctrl.staleness_guard.get_price_age_ms("DOGE-USDT"))
+            self.assertEqual(ctrl.staleness_guard.get_price_age_ms("BGB-USDT"), 0)
 
     def test_bad_timestamps_rejected(self):
         for stamp in (0, None, NOW, STAMP + 1, float("nan")):
