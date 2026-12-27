@@ -28,7 +28,7 @@ MIN_ORDER = D("10")
 MID = D("105")
 
 
-def _executor(total_quote, open_order_cap=None):
+def _executor(total_quote, open_order_cap=None, custom_info=None):
     strategy = MagicMock(spec=ScriptStrategyBase)
     type(strategy).market_info = PropertyMock(return_value=MagicMock())
     type(strategy).current_timestamp = PropertyMock(return_value=1234567890)
@@ -42,7 +42,8 @@ def _executor(total_quote, open_order_cap=None):
         start_price=D("100"), end_price=D("110"), limit_price=D("95"), total_amount_quote=D(total_quote),
         min_spread_between_orders=D("0.005"), min_order_amount_quote=MIN_ORDER, max_open_orders=5,
         max_executed_open_orders=open_order_cap,
-        triple_barrier_config=TripleBarrierConfig(take_profit=D("0.01"), stop_loss=D("0.05")))
+        triple_barrier_config=TripleBarrierConfig(take_profit=D("0.01"), stop_loss=D("0.05")),
+        custom_info=custom_info)
     with patch.object(GridExecutor, "get_price", MagicMock(return_value=MID)):
         executor = GridExecutor(strategy, config, 1.0)
         executor.mid_price = MID

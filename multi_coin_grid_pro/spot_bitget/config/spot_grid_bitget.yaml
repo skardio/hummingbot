@@ -9,6 +9,7 @@ controller_name: spot_grid_bitget
 # Cap applies only to executors created at or after the configured UTC activation.
 # Existing executors retain the cap stored in their immutable executor config.
 max_executed_buy_orders_per_executor: 2
+cap_aware_reservation_enabled: true
 buy_cap_activation_timestamp_utc: "2026-12-20T00:42:36+00:00"
 buy_cap_config_version: bitget-buy-cap-v2
 isolated_breaker_enabled: true  # Spot only, requires fresh market-wide evidence

@@ -11,6 +11,7 @@ from hummingbot.core.clock_mode import ClockMode
 from hummingbot.core.data_type.common import PositionMode, TradeType
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base, StrategyV2ConfigBase
 from hummingbot.strategy_v2.executors.data_types import PositionSummary
+from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction
@@ -48,6 +49,47 @@ class TestStrategyV2Base(IsolatedAsyncioWrapperTestCase):
         self.strategy.start(Clock(ClockMode.BACKTEST), self.start_timestamp)
         self.strategy.tick(self.start_timestamp + 10)
         self.assertTrue(self.strategy.ready_to_trade)
+
+    async def test_listener_rolls_back_unstarted_create_after_execution_failure(self):
+        controller = MagicMock()
+        controller.executors_update_event = asyncio.Event()
+        self.strategy.controllers = {"controller_1": controller}
+        self.strategy.actions_queue = asyncio.Queue()
+        self.strategy.executor_orchestrator.active_executors = {
+            "controller_1": []
+        }
+        self.strategy.executor_orchestrator.execute_actions.side_effect = (
+            RuntimeError("persistence failed")
+        )
+        action = CreateExecutorAction(
+            controller_id="controller_1",
+            executor_config=GridExecutorConfig(
+                id="unstarted",
+                timestamp=1234,
+                connector_name="binance",
+                trading_pair="ETH-USDT",
+                side=TradeType.BUY,
+                start_price=Decimal("100"),
+                end_price=Decimal("200"),
+                limit_price=Decimal("90"),
+                total_amount_quote=Decimal("100"),
+                triple_barrier_config=TripleBarrierConfig(),
+                custom_info={"entry_risk_bucket": "L2"},
+            ),
+        )
+
+        listener = asyncio.create_task(
+            self.strategy.listen_to_executor_actions()
+        )
+        await self.strategy.actions_queue.put([action])
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        controller.rollback_failed_create_action.assert_called_once_with(action)
+        self.assertTrue(controller.executors_update_event.is_set())
+        listener.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await listener
 
     def test_init_markets(self):
         StrategyV2Base.init_markets(self.strategy_config)

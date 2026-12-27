@@ -420,7 +420,8 @@ class TestMultiCoinGridControllerExtended:
         assert "Grid SL: 2.00% | Indicative SL: €0.2033" in rendered
         assert "config SL 5.00% | PRM ATR" in rendered
         assert "Executor P&L: €-0.16 (-0.75%)" in rendered
-        assert "Open Position: €20.88 | Reserved Exposure: €31.82" in rendered
+        assert "Open Position: €20.88" in rendered
+        assert "Reserved: €31.82" in rendered
 
     def test_status_pending_buy_and_missing_config_show_na(self, controller):
         controller.active_coin = "EDGE-USDT"
@@ -459,7 +460,8 @@ class TestMultiCoinGridControllerExtended:
 
         assert "Avg Entry: €N/A | Connector Price: €N/A" in rendered
         assert "Grid SL: N/A | Indicative SL: €N/A" in rendered
-        assert "Open Position: €0.00 | Reserved Exposure: €31.82" in rendered
+        assert "Open Position: €0.00" in rendered
+        assert "Reserved: €31.82" in rendered
 
     def test_status_without_active_executor_omits_position_details(self, controller):
         controller.active_coin = None

@@ -37,8 +37,8 @@ def test_bitget_recovery_sampling_starts_after_first_completed_buy():
 def test_bitget_quote_volume_uses_one_effective_threshold():
     config = SpotGridBitgetConfig(**SpotGridBitgetConfigManager().load_config())
 
-    assert config.min_24h_volume_eur == Decimal("2000000")
-    assert config.min_24h_volume_usdt == Decimal("2000000")
+    assert config.min_24h_volume_eur == Decimal("1000000")
+    assert config.min_24h_volume_usdt == Decimal("1000000")
 
     defaults = SpotGridBitgetConfig(min_24h_volume_quote=Decimal("750000"))
     assert defaults.min_24h_volume_eur == defaults.min_24h_volume_usdt == Decimal("750000")

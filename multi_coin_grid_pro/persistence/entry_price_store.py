@@ -137,6 +137,25 @@ class EntryPriceStore:
         ).fetchone()
         return Decimal(row["price"]) if row else None
 
+    def get_record(self, symbol: str) -> Optional[Dict[str, object]]:
+        """Get the complete persisted entry-price record for rollback/recovery."""
+        row = self.conn.execute(
+            """
+            SELECT price, timestamp, executor_id, updated_at
+            FROM entry_prices
+            WHERE symbol = ?
+            """,
+            (symbol,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "price": Decimal(row["price"]),
+            "timestamp": float(row["timestamp"]),
+            "executor_id": str(row["executor_id"] or ""),
+            "updated_at": float(row["updated_at"]),
+        }
+
     def count(self) -> int:
         """Return number of stored entry prices."""
         row = self.conn.execute("SELECT COUNT(*) as cnt FROM entry_prices").fetchone()

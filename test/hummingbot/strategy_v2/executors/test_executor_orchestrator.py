@@ -124,6 +124,115 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.orchestrator.execute_actions(actions)
         self.assertEqual(len(self.orchestrator.active_executors["test"]), 1)
 
+    @patch.object(GridExecutor, "start")
+    @patch.object(GridExecutor, "_generate_grid_levels")
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_create_executor_persists_entry_bucket_snapshot_immediately(
+        self,
+        markets_recorder_mock,
+        _generate_grid_levels_mock,
+        _grid_start_mock,
+    ):
+        recorder = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.return_value = recorder
+        config = GridExecutorConfig(
+            timestamp=1234,
+            connector_name="binance",
+            trading_pair="ETH-USDT",
+            side=TradeType.BUY,
+            total_amount_quote=Decimal("100"),
+            start_price=Decimal("100"),
+            end_price=Decimal("200"),
+            limit_price=Decimal("90"),
+            triple_barrier_config=TripleBarrierConfig(
+                take_profit=Decimal("0.01"),
+                stop_loss=Decimal("0.2"),
+            ),
+            custom_info={
+                "entry_risk_bucket": "L2",
+                "entry_bucket_timestamp": 1234.0,
+            },
+        )
+
+        self.orchestrator.execute_action(CreateExecutorAction(
+            executor_config=config,
+            controller_id="test",
+        ))
+
+        recorder.store_or_update_executor.assert_called_once()
+        persisted_executor = recorder.store_or_update_executor.call_args.args[0]
+        self.assertEqual(
+            persisted_executor.get_custom_info()["entry_risk_bucket"],
+            "L2",
+        )
+
+    @patch.object(GridExecutor, "start")
+    @patch.object(GridExecutor, "_generate_grid_levels")
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_create_executor_does_not_start_when_snapshot_persistence_fails(
+        self,
+        markets_recorder_mock,
+        _generate_grid_levels_mock,
+        grid_start_mock,
+    ):
+        recorder = MagicMock(spec=MarketsRecorder)
+        recorder.store_or_update_executor.side_effect = RuntimeError(
+            "database unavailable"
+        )
+        markets_recorder_mock.return_value = recorder
+        config = GridExecutorConfig(
+            timestamp=1234,
+            connector_name="binance",
+            trading_pair="ETH-USDT",
+            side=TradeType.BUY,
+            total_amount_quote=Decimal("100"),
+            start_price=Decimal("100"),
+            end_price=Decimal("200"),
+            limit_price=Decimal("90"),
+            triple_barrier_config=TripleBarrierConfig(
+                take_profit=Decimal("0.01"),
+                stop_loss=Decimal("0.2"),
+            ),
+            custom_info={
+                "entry_risk_bucket": "L2",
+                "entry_bucket_timestamp": 1234.0,
+            },
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "database unavailable"):
+            self.orchestrator.execute_action(CreateExecutorAction(
+                executor_config=config,
+                controller_id="test",
+            ))
+
+        grid_start_mock.assert_not_called()
+        self.assertEqual(self.orchestrator.active_executors["test"], [])
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_closed_executor_is_retained_when_snapshot_persistence_fails(
+        self,
+        markets_recorder_mock,
+    ):
+        recorder = MagicMock(spec=MarketsRecorder)
+        recorder.store_or_update_executor.side_effect = RuntimeError(
+            "database unavailable"
+        )
+        markets_recorder_mock.return_value = recorder
+        executor = MagicMock()
+        executor.is_active = False
+        executor.config.id = "test"
+        executor.config.controller_id = "test"
+        self.orchestrator.cached_performance["test"] = PerformanceReport()
+        self.orchestrator.active_executors["test"] = [executor]
+
+        self.orchestrator.execute_action(StoreExecutorAction(
+            executor_id="test",
+            controller_id="test",
+        ))
+
+        self.assertEqual(self.orchestrator.active_executors["test"], [executor])
+        recorder.store_or_update_executor.assert_called_once_with(executor)
+
     def test_execute_actions_coalesces_duplicate_stops_by_priority(self):
         self.orchestrator.execute_action = MagicMock()
         actions = [

@@ -430,7 +430,7 @@ def compute_config_hash(config_dict: Dict, logger: Optional[logging.Logger] = No
     relevant_keys = [
         "max_simultaneous_coins", "total_amount_quote",
         "max_executed_buy_orders_per_executor", "buy_cap_activation_timestamp_utc",
-        "buy_cap_config_version", "adaptive_buy_shadow_mode",
+        "buy_cap_config_version", "cap_aware_reservation_enabled", "adaptive_buy_shadow_mode",
         "trend_min_change_pct", "min_grid_spread_pct",
         "smart_entry_filter", "use_multi_timeframe_buy",
         "risk_limits", "observability"

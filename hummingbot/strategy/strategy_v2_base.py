@@ -287,9 +287,11 @@ class StrategyV2Base(ScriptStrategyBase):
         Asynchronously listen to actions from the controllers and execute them.
         """
         while True:
+            actions = []
             try:
                 actions = await self.actions_queue.get()
                 self.executor_orchestrator.execute_actions(actions)
+                self._commit_started_create_actions(actions)
                 self.update_executors_info()
                 controller_id = actions[0].controller_id
                 controller = self.controllers.get(controller_id)
@@ -301,7 +303,66 @@ class StrategyV2Base(ScriptStrategyBase):
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                self._rollback_unstarted_create_actions(actions)
+                controller_ids = {
+                    action.controller_id
+                    for action in actions
+                    if hasattr(action, "controller_id")
+                }
+                try:
+                    self.update_executors_info()
+                except Exception as update_exc:
+                    self.logger().error(
+                        "Error refreshing executors after action failure: %s",
+                        update_exc,
+                        exc_info=True,
+                    )
+                finally:
+                    for controller_id in controller_ids:
+                        controller = self.controllers.get(controller_id)
+                        if controller is not None:
+                            controller.executors_update_event.set()
                 self.logger().error(f"Error executing action: {e}", exc_info=True)
+
+    def _rollback_unstarted_create_actions(self, actions: List[ExecutorAction]) -> None:
+        for action in actions:
+            if not isinstance(action, CreateExecutorAction):
+                continue
+            executor_id = action.executor_config.id
+            started = any(
+                executor.config.id == executor_id
+                for executor in self.executor_orchestrator.active_executors.get(
+                    action.controller_id, []
+                )
+            )
+            controller = self.controllers.get(action.controller_id)
+            if started:
+                commit = getattr(controller, "commit_create_action", None)
+                if callable(commit):
+                    commit(action)
+                continue
+            rollback = getattr(
+                controller, "rollback_failed_create_action", None
+            )
+            if callable(rollback):
+                try:
+                    rollback(action)
+                except Exception as exc:
+                    self.logger().error(
+                        "Error rolling back failed executor %s: %s",
+                        executor_id,
+                        exc,
+                        exc_info=True,
+                    )
+
+    def _commit_started_create_actions(self, actions: List[ExecutorAction]) -> None:
+        for action in actions:
+            if not isinstance(action, CreateExecutorAction):
+                continue
+            controller = self.controllers.get(action.controller_id)
+            commit = getattr(controller, "commit_create_action", None)
+            if callable(commit):
+                commit(action)
 
     def update_executors_info(self):
         """

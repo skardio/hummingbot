@@ -93,6 +93,28 @@ Vervolgens is vanuit ChatGPT `get_database_overview` uitgevoerd en was de respon
 
 **Nog niet bewezen als beschikbaar:** `get_regime_history` en toekomstige tools voor momentum, operationele status of datakwaliteit. Pas na nieuwe tool-discovery en test als afgerond markeren.
 
+### 5.1 Vereiste executor bucket-entryvelden
+
+Lees de volgende velden uit zowel `Executors.custom_info` als de opgeslagen `Executors.config.custom_info`; de uitkomst uit `custom_info` is de primaire analysebron. Nieuwe executors krijgen bij registratie één immutable snapshot; oudere records zonder deze velden moeten `NULL` blijven.
+
+- `entry_risk_bucket`
+- `entry_bucket_classification_reason`
+- `entry_bucket_volume_24h_quote`
+- `entry_bucket_spread_pct`
+- `entry_bucket_limit_pct`
+- `entry_bucket_limit_quote`
+- `entry_bucket_exposure_before`
+- `entry_bucket_exposure_after`
+- `entry_bucket_available_before`
+- `entry_bucket_available_after`
+- `entry_theoretical_grid_budget`
+- `entry_financial_reservation`
+- `entry_effective_buy_cap`
+- `entry_portfolio_reference`
+- `entry_bucket_timestamp`
+
+Aanbevolen SQLite-extractie: `json_extract(custom_info, '$.<veld>')`. ARBI mag ontbrekende JSON-sleutels niet als `0`, lege tekst of een gereconstrueerde classificatie teruggeven; alle vijftien velden blijven dan `NULL`.
+
 ## 6. Database-inventaris — 32 bestanden
 
 Inventaris van **30 SQLite-bestanden direct in `data/` en 2 in `data/backup/`**, door de lokale Codex-inventarisatie vastgesteld. Niet alle bestanden mogen automatisch in de MCP-allowlist.

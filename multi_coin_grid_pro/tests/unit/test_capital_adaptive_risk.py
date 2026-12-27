@@ -471,7 +471,7 @@ class TestSelectionOnlyPicksFundableCoins:
         assert source.count("self._select_entry_fallback(") == 3
         assert "_fb_coin" not in source
         assert source.count("self._calculate_entry_notional(") == 2
-        assert source.count("self._finalize_entry_notional(") == 2
+        assert source.count("self._finalize_entry_notional(") == 4
 
 
 class TestEntryFallbackUsesFullValidation:
@@ -724,7 +724,7 @@ class TestEntrySizingConsistency:
     def test_primary_and_additional_routes_share_sizing_and_final_risk_checks(self):
         source = inspect.getsource(MultiCoinGridController.determine_executor_actions)
         assert source.count("self._calculate_entry_notional(") == 2
-        assert source.count("self._finalize_entry_notional(") == 2
+        assert source.count("self._finalize_entry_notional(") == 4
         assert "quality_size_multiplier(self._quality_score, halved=" not in source
 
     def test_final_budget_check_uses_exact_post_multiplier_size(self):

@@ -501,9 +501,22 @@ class ExecutorOrchestrator:
         else:
             raise ValueError("Unsupported executor config type")
 
+        custom_info = getattr(executor_config, "custom_info", None)
+        if (
+            isinstance(custom_info, dict)
+            and custom_info.get("entry_risk_bucket") is not None
+        ):
+            try:
+                MarketsRecorder.get_instance().store_or_update_executor(executor)
+            except Exception as exc:
+                self.logger().error(
+                    "Error storing entry bucket snapshot for executor id %s: %s",
+                    executor.config.id,
+                    exc,
+                )
+                raise
         executor.start()
         self.active_executors[controller_id].append(executor)
-        # MarketsRecorder.get_instance().store_or_update_executor(executor)
         self.logger().debug(f"Created {type(executor).__name__} for controller {controller_id}")
 
     def stop_executor(self, action: StopExecutorAction):
@@ -640,7 +653,12 @@ class ExecutorOrchestrator:
             self._update_cached_performance(controller_id, executor.executor_info)
         except Exception as e:
             self.logger().error(f"Error storing executor id {executor_id}: {str(e)}.")
-            self.logger().error(f"Executor info: {executor.executor_info} | Config: {executor.config}")
+            self.logger().error(
+                "Executor info: %s | Config: %s",
+                getattr(executor, "executor_info", None),
+                getattr(executor, "config", None),
+            )
+            return
 
         self.active_executors[controller_id].remove(executor)
         del executor

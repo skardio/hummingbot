@@ -119,7 +119,7 @@ class TestFinalSizeGuard:
     def test_primary_and_secondary_paths_have_no_unguarded_create_call(self):
         import inspect
         source = inspect.getsource(MultiCoinGridController.determine_executor_actions)
-        assert source.count("self._create_grid_action(") == 2
+        assert source.count("self._create_grid_action(") == 4
         assert "_check_position_limits(" not in source  # guard lives in _create_grid_action only
 
 

@@ -429,6 +429,43 @@ class RiskBucketExposureTracker:
         max_value = self._config.limits.get(profile.bucket, 0.0) / 100.0 * self._portfolio
         return max(0.0, max_value - self.get_bucket_total(profile.bucket))
 
+    def profile_for(
+        self,
+        symbol: str,
+        metrics: Optional[MarketMetrics] = None,
+    ) -> TradabilityProfile:
+        """Return the locked profile, or a fresh read-only classification."""
+        base = _normalize_base(symbol)
+        return self._profiles.get(base) or self._classifier.classify(symbol, metrics)
+
+    def bucket_snapshot(
+        self,
+        symbol: str,
+        metrics: Optional[MarketMetrics] = None,
+    ) -> dict:
+        """Read-only classification and capacity details for observability."""
+        profile = self.profile_for(symbol, metrics)
+        if profile.is_blocked:
+            return {
+                "bucket": profile.bucket.value,
+                "reason": profile.reason,
+                "limit_pct": 0.0,
+                "limit": 0.0,
+                "used": 0.0,
+                "remaining": 0.0,
+            }
+        limit_pct = self._config.limits.get(profile.bucket, 0.0)
+        limit = limit_pct / 100.0 * self._portfolio
+        used = self.get_bucket_total(profile.bucket)
+        return {
+            "bucket": profile.bucket.value,
+            "reason": profile.reason,
+            "limit_pct": limit_pct,
+            "limit": limit,
+            "used": used,
+            "remaining": max(0.0, limit - used),
+        }
+
     def can_add(
         self,
         symbol: str,

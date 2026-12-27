@@ -75,6 +75,7 @@ from multi_coin_grid_pro.filters import CandleIndicators, SmartEntryConfig, Smar
 # Story 6 Part 2: Momentum Indicators
 from multi_coin_grid_pro.indicators.momentum_indicators import MomentumIndicatorService
 from multi_coin_grid_pro.logic.bitget_depth import book_time_ms, capped_quote, check_book
+from multi_coin_grid_pro.logic.cap_aware_reservation import calculate_grid_plan, minimum_quantized_level_quote
 from multi_coin_grid_pro.logic.coin_selector import CoinSelector
 from multi_coin_grid_pro.logic.exit_safety import (
     fee_aware_exit_decision,
@@ -952,6 +953,76 @@ class MultiCoinGridController(ControllerBase):
     def _balance_currency(self) -> str:
         """Return the configured balance currency, falling back to quote asset."""
         return getattr(self.config, "balance_currency", None) or self.config.quote_asset
+
+    def _cap_aware_reservation_enabled(self) -> bool:
+        connector = str(getattr(self.config, "connector_name", "")).removesuffix("_paper_trade")
+        return bool(
+            connector == "bitget"
+            and str(getattr(self.config, "quote_asset", "")).upper() == "USDT"
+            and getattr(self.config, "cap_aware_reservation_enabled", False) is True
+        )
+
+    def _effective_buy_cap_for_reservation(self, timestamp: Optional[float] = None) -> Optional[int]:
+        cap = self._executor_open_order_cap(
+            self.market_data_provider.time() if timestamp is None else timestamp
+        )
+        return cap if cap is None or cap > 0 else None
+
+    def _minimum_cap_aware_reservation(self, symbol: str) -> Optional[Tuple[Decimal, Decimal]]:
+        if not self._cap_aware_reservation_enabled():
+            minimum_grid = Decimal(str(self.config.min_order_amount_quote)) * MIN_VIABLE_LEVELS
+            return minimum_grid, minimum_grid
+        try:
+            trend = self.trend_calculator.get_trend(symbol)
+            rules = self.connector.trading_rules[symbol]
+            price = Decimal(str(trend.current_price))
+            quote_per_level = minimum_quantized_level_quote(
+                price=price,
+                min_order_amount_quote=Decimal(str(self.config.min_order_amount_quote)),
+                min_notional_size=Decimal(str(rules.min_notional_size)),
+                min_base_amount_increment=Decimal(str(rules.min_base_amount_increment)),
+            )
+            minimum_grid = quote_per_level * MIN_VIABLE_LEVELS
+            cap = self._effective_buy_cap_for_reservation()
+            executable = int(MIN_VIABLE_LEVELS) if cap is None else min(int(MIN_VIABLE_LEVELS), cap)
+            return minimum_grid, quote_per_level * Decimal(str(executable))
+        except Exception as exc:
+            fallback = Decimal(str(self.config.min_order_amount_quote)) * MIN_VIABLE_LEVELS
+            self.logger().warning(
+                "[CAP_AWARE_RESERVATION] symbol=%s binding_limit=PREVIEW "
+                "reason=CONSERVATIVE_MINIMUM_FALLBACK detail=%s",
+                symbol,
+                exc,
+            )
+            return fallback, fallback
+
+    def _reservation_for_executor_config(
+        self,
+        executor_config,
+    ) -> Tuple[Decimal, Decimal, Decimal]:
+        theoretical = Decimal(str(executor_config.total_amount_quote))
+        custom = executor_config.custom_info if isinstance(executor_config.custom_info, dict) else {}
+        enabled = bool(
+            self._cap_aware_reservation_enabled()
+            and custom.get("cap_aware_reservation_enabled") is True
+        )
+        if not enabled:
+            return theoretical, theoretical, Decimal(
+                str(self.config.min_order_amount_quote)
+            ) * MIN_VIABLE_LEVELS
+        try:
+            reservation = Decimal(str(custom["financial_reservation"]))
+            minimum_grid = Decimal(str(custom["minimum_grid_budget"]))
+        except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid CAP-aware reservation metadata: {exc}") from exc
+        if not reservation.is_finite() or reservation <= 0:
+            raise ValueError("invalid CAP-aware financial reservation")
+        if not minimum_grid.is_finite() or minimum_grid <= 0:
+            raise ValueError("invalid CAP-aware minimum grid budget")
+        return theoretical, reservation, minimum_grid
+
+    def _reservation_for_grid_action(self, grid_action) -> Tuple[Decimal, Decimal, Decimal]:
+        return self._reservation_for_executor_config(grid_action.executor_config)
 
     def _minimum_quote_volume(self) -> Decimal:
         """Return the connector's existing effective quote-volume threshold."""
@@ -2291,8 +2362,18 @@ class MultiCoinGridController(ControllerBase):
                 continue
             cfg = getattr(executor, "config", None)
             trading_pair = getattr(cfg, "trading_pair", None)
-            notional = float(getattr(cfg, "total_amount_quote", 0) or 0)
-            if not trading_pair or notional <= 0:
+            try:
+                _, reservation, _ = self._reservation_for_executor_config(cfg)
+            except Exception as exc:
+                self.logger().warning(
+                    "[CAP_AWARE_RESTORE] pair=%s reason=INVALID_RESERVATION detail=%s; "
+                    "using conservative full grid budget",
+                    trading_pair,
+                    exc,
+                )
+                reservation = Decimal(str(getattr(cfg, "total_amount_quote", 0) or 0))
+            notional = float(reservation)
+            if not trading_pair or reservation <= 0:
                 continue
             executor_id = getattr(executor, "id", None) or getattr(executor, "config_id", None)
             if not executor_id:
@@ -2302,7 +2383,7 @@ class MultiCoinGridController(ControllerBase):
                 self.budget_allocator.reserve(
                     executor_id=executor_id,
                     symbol=trading_pair,
-                    amount=Decimal(str(notional)),
+                    amount=reservation,
                     grid_levels=getattr(cfg, "max_open_orders", self.config.num_grids),
                     timestamp=float(getattr(cfg, "timestamp", self.market_data_provider.time())),
                 )
@@ -2310,7 +2391,7 @@ class MultiCoinGridController(ControllerBase):
                     getattr(cfg, "timestamp", self.market_data_provider.time())
                 )
             existing = self.current_exposure_per_coin.get(trading_pair, Decimal("0"))
-            planned = Decimal(str(notional))
+            planned = reservation
             if existing != planned:
                 self._update_exposure_tracking(trading_pair, planned - existing)
             self.risk_manager.restore_open_allocation(
@@ -6074,13 +6155,30 @@ class MultiCoinGridController(ControllerBase):
                     )
                     return actions
 
-                adjusted_size = self._finalize_entry_notional(
-                    best_coin, adjusted_size, raw_available_balance
-                )
-                if adjusted_size is None:
-                    return actions
-
-                grid_action = self._create_grid_action(best_coin, adjusted_size)
+                if self._cap_aware_reservation_enabled():
+                    preview_action = self._create_grid_action(best_coin, adjusted_size)
+                    if preview_action is None:
+                        return actions
+                    adjusted_size = self._finalize_entry_notional(
+                        best_coin,
+                        adjusted_size,
+                        raw_available_balance,
+                        grid_action=preview_action,
+                    )
+                    if adjusted_size is None:
+                        return actions
+                    grid_action = preview_action
+                else:
+                    adjusted_size = self._finalize_entry_notional(
+                        best_coin,
+                        adjusted_size,
+                        raw_available_balance,
+                    )
+                    if adjusted_size is None:
+                        return actions
+                    grid_action = self._create_grid_action(best_coin, adjusted_size)
+                    if grid_action is None:
+                        return actions
                 if grid_action and self._register_grid_reservations(
                     best_coin, grid_action, now_ts, primary=True
                 ):
@@ -6215,13 +6313,30 @@ class MultiCoinGridController(ControllerBase):
                         f"(adjusted: €{adjusted_size:.2f})"
                     )
 
-                    adjusted_size = self._finalize_entry_notional(
-                        candidate_coin, adjusted_size, raw_available_balance
-                    )
-                    if adjusted_size is None:
-                        continue
-
-                    grid_action = self._create_grid_action(candidate_coin, adjusted_size)
+                    if self._cap_aware_reservation_enabled():
+                        preview_action = self._create_grid_action(candidate_coin, adjusted_size)
+                        if preview_action is None:
+                            continue
+                        adjusted_size = self._finalize_entry_notional(
+                            candidate_coin,
+                            adjusted_size,
+                            raw_available_balance,
+                            grid_action=preview_action,
+                        )
+                        if adjusted_size is None:
+                            continue
+                        grid_action = preview_action
+                    else:
+                        adjusted_size = self._finalize_entry_notional(
+                            candidate_coin,
+                            adjusted_size,
+                            raw_available_balance,
+                        )
+                        if adjusted_size is None:
+                            continue
+                        grid_action = self._create_grid_action(candidate_coin, adjusted_size)
+                        if grid_action is None:
+                            continue
                     if grid_action and self._register_grid_reservations(
                         candidate_coin, grid_action, now_ts, primary=False
                     ):
@@ -6681,7 +6796,7 @@ class MultiCoinGridController(ControllerBase):
             entry_price = self.entry_prices[trading_pair]
             del self.entry_prices[trading_pair]
             entry_price_store = getattr(self, "entry_price_store", None)
-            if entry_price_store:
+            if entry_price_store and reason != "create_persistence_failed":
                 try:
                     entry_price_store.delete(trading_pair)
                 except Exception:
@@ -6691,23 +6806,45 @@ class MultiCoinGridController(ControllerBase):
                 f"(was €{entry_price:.4f}, reason={reason})"
             )
 
+        released_reservation = None
         if hasattr(self, 'budget_allocator'):
-            self.budget_allocator.release(tracked_executor_id)
+            released_reservation = self.budget_allocator.release(tracked_executor_id)
         self.active_coins.pop(trading_pair, None)
         self.logger().info(
             f"📊 Removed {trading_pair} from active_coins after confirmed close: "
             f"{list(self.active_coins.keys())}"
         )
 
+        bucket_snapshot = None
         try:
             bucket_tracker = getattr(self, "bucket_tracker", None)
             if bucket_tracker:
+                bucket_snapshot = bucket_tracker.bucket_snapshot(trading_pair)
                 bucket_tracker.clear_coin(trading_pair)
         except Exception as _bte:
             self.logger().warning(f"⚠️  Bucket tracker clear_coin failed: {_bte}")
         unrestored = getattr(self, "_unrestored_bucket_reservations", None)
         if unrestored is not None:
             unrestored.pop(trading_pair, None)
+        if released_reservation is not None and self._cap_aware_reservation_enabled():
+            remaining_bucket_exposure = 0.0
+            if bucket_snapshot:
+                try:
+                    from multi_coin_grid_pro.core.risk_buckets import CoinBucket
+
+                    remaining_bucket_exposure = self.bucket_tracker.get_bucket_total(
+                        CoinBucket(bucket_snapshot["bucket"])
+                    )
+                except Exception:
+                    remaining_bucket_exposure = 0.0
+            self.logger().info(
+                "[CAP_AWARE_RELEASED] symbol=%s executor_id=%s "
+                "released_reservation=%s remaining_bucket_exposure=%s",
+                trading_pair,
+                executor_id,
+                released_reservation,
+                remaining_bucket_exposure,
+            )
 
         price_history = getattr(self, "price_history_for_volatility", {})
         if trading_pair in price_history:
@@ -8649,11 +8786,18 @@ class MultiCoinGridController(ControllerBase):
             return False
 
         try:
-            notional = Decimal(str(executor_config.total_amount_quote))
+            theoretical_notional = Decimal(str(executor_config.total_amount_quote))
             custom_info = getattr(executor_config, "custom_info", None)
             if not isinstance(custom_info, dict):
                 raise ValueError("missing custom_info")
             entry_price = Decimal(str(custom_info["controller_entry_price"]))
+            cap_enabled = bool(
+                self._cap_aware_reservation_enabled()
+                and custom_info.get("cap_aware_reservation_enabled") is True
+            )
+            theoretical_notional, notional, _minimum_grid = (
+                self._reservation_for_executor_config(executor_config)
+            )
         except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
             self.logger().error(
                 "[RESERVATION] %s invalid action metadata: %s", symbol, exc
@@ -8675,6 +8819,17 @@ class MultiCoinGridController(ControllerBase):
             )
             return False
 
+        metrics = self._entry_market_metrics(symbol)
+        bucket_snapshot = self.bucket_tracker.bucket_snapshot(symbol, metrics)
+        bucket_snapshot_before = dict(bucket_snapshot)
+        fallback_reason = (
+            "none"
+            if cap_enabled and getattr(executor_config, "max_executed_open_orders", None) is not None
+            else "cap_disabled_full_reservation"
+            if cap_enabled
+            else "none"
+        )
+
         reserved = self.budget_allocator.reserve(
             executor_id=executor_id,
             symbol=symbol,
@@ -8688,13 +8843,43 @@ class MultiCoinGridController(ControllerBase):
                 symbol, executor_id,
             )
             return False
+        theoretical = Decimal(str(executor_config.total_amount_quote))
+        if cap_enabled and should_log(
+            f"cap_aware_reservation_{executor_id}", interval_sec=60
+        ):
+            self.logger().info(
+                "[CAP_AWARE_RESERVATION] symbol=%s executor_id=%s bucket=%s "
+                "bucket_classification_reason=%s portfolio_reference=%s configured_buy_cap=%s "
+                "effective_buy_cap=%s theoretical_grid_levels=%s executable_buy_levels=%s "
+                "quote_per_level=%s theoretical_grid_budget=%s financial_reservation=%s "
+                "reservation_difference=%s bucket_limit=%s bucket_headroom_before=%s "
+                "bucket_headroom_after=%s fallback_reason=%s",
+                symbol,
+                executor_id,
+                bucket_snapshot["bucket"],
+                bucket_snapshot["reason"],
+                self.config.risk_reference_balance,
+                getattr(executor_config, "max_executed_open_orders", None),
+                custom_info.get("executable_buy_levels")
+                if cap_enabled else None,
+                custom_info.get("planned_grid_levels"),
+                custom_info.get("executable_buy_levels"),
+                custom_info.get("quote_per_level"),
+                theoretical,
+                notional,
+                theoretical - notional,
+                bucket_snapshot["limit"],
+                bucket_snapshot["remaining"],
+                max(0.0, float(bucket_snapshot["remaining"]) - float(notional)),
+                fallback_reason,
+            )
 
         exposure_added = False
         active_added = False
         risk_attempted = False
         try:
             self.bucket_tracker.set_pending(
-                symbol, float(notional), metrics=self._entry_market_metrics(symbol)
+                symbol, float(notional), metrics=metrics
             )
             self._update_exposure_tracking(symbol, notional)
             exposure_added = True
@@ -8706,6 +8891,35 @@ class MultiCoinGridController(ControllerBase):
                 notional=notional,
                 now=now_ts,
             )
+            bucket_snapshot_after = self.bucket_tracker.bucket_snapshot(
+                symbol, metrics
+            )
+            custom_info.update({
+                "entry_risk_bucket": bucket_snapshot_after["bucket"],
+                "entry_bucket_classification_reason": bucket_snapshot_after["reason"],
+                "entry_bucket_volume_24h_quote": (
+                    metrics.volume_24h_usd if metrics is not None else None
+                ),
+                "entry_bucket_spread_pct": (
+                    metrics.spread_pct if metrics is not None else None
+                ),
+                "entry_bucket_limit_pct": bucket_snapshot_after["limit_pct"],
+                "entry_bucket_limit_quote": bucket_snapshot_after["limit"],
+                "entry_bucket_exposure_before": bucket_snapshot_before["used"],
+                "entry_bucket_exposure_after": bucket_snapshot_after["used"],
+                "entry_bucket_available_before": bucket_snapshot_before["remaining"],
+                "entry_bucket_available_after": bucket_snapshot_after["remaining"],
+                "entry_theoretical_grid_budget": str(theoretical_notional),
+                "entry_financial_reservation": str(notional),
+                "entry_effective_buy_cap": custom_info.get(
+                    "effective_buy_cap",
+                    getattr(executor_config, "max_executed_open_orders", None),
+                ),
+                "entry_portfolio_reference": float(
+                    self.config.risk_reference_balance
+                ),
+                "entry_bucket_timestamp": float(now_ts),
+            })
         except Exception as exc:
             self.logger().error("[RESERVATION] %s registration failed: %s", symbol, exc)
             if risk_attempted:
@@ -8717,6 +8931,50 @@ class MultiCoinGridController(ControllerBase):
             self.bucket_tracker.clear_coin(symbol)
             self.budget_allocator.release(executor_id)
             return False
+
+        high_water_marks = getattr(
+            getattr(self, "professional_risk_manager", None),
+            "position_high_water_marks",
+            {},
+        )
+        entry_price_store_record = None
+        entry_price_store = getattr(self, "entry_price_store", None)
+        get_entry_record = getattr(entry_price_store, "get_record", None)
+        if callable(get_entry_record):
+            try:
+                record = get_entry_record(symbol)
+                if isinstance(record, dict):
+                    entry_price_store_record = record
+            except Exception as exc:
+                self.logger().warning(
+                    "[CREATE_ROLLBACK] pair=%s could not snapshot persisted "
+                    "entry metadata: %s",
+                    symbol,
+                    exc,
+                )
+        rollback_state = {
+            "active_coin": self.active_coin,
+            "active_executor_id": self.active_executor_id,
+            "active_executor_notional": self._active_executor_notional,
+            "next_allocation_quote": self._next_allocation_quote,
+            "last_switch_time": self.last_switch_time,
+            "last_grid_creation_time": self.last_grid_creation_time,
+            "last_grid_price_present": symbol in self.last_grid_price,
+            "last_grid_price": self.last_grid_price.get(symbol),
+            "coin_performance_present": symbol in self.coin_performance,
+            "coin_performance": self.coin_performance.get(symbol),
+            "high_water_mark_present": symbol in high_water_marks,
+            "high_water_mark": high_water_marks.get(symbol),
+            "entry_price_present": symbol in self.entry_prices,
+            "entry_price": self.entry_prices.get(symbol),
+            "entry_price_store_record": entry_price_store_record,
+        }
+        rollback_states = getattr(
+            self, "_pending_create_rollback_states", None
+        )
+        if rollback_states is None:
+            rollback_states = self._pending_create_rollback_states = {}
+        rollback_states[executor_id] = rollback_state
 
         if primary:
             self.active_executor_id = executor_id
@@ -8744,6 +9002,114 @@ class MultiCoinGridController(ControllerBase):
             list(self.active_coins), len(self.active_coins), self._get_current_max_slots(),
         )
         return True
+
+    def rollback_failed_create_action(self, action) -> bool:
+        """Undo reservations when a created action was not started or persisted."""
+        executor_config = getattr(action, "executor_config", None)
+        symbol = getattr(executor_config, "trading_pair", None)
+        executor_id = getattr(executor_config, "id", None)
+        if (
+            not symbol
+            or not executor_id
+            or self.active_coins.get(symbol) != executor_id
+        ):
+            return False
+        cleared = self._clear_position_tracking_after_confirmed_close(
+            symbol,
+            executor_id,
+            reason="create_persistence_failed",
+        )
+        if not cleared:
+            return False
+        self.risk_manager.release_allocation(symbol)
+        rollback_states = getattr(
+            self, "_pending_create_rollback_states", {}
+        )
+        rollback_state = rollback_states.pop(executor_id, None)
+        if rollback_state is None:
+            if self.active_executor_id == executor_id:
+                self.active_executor_id = None
+                self.active_coin = None
+                self._active_executor_notional = Decimal("0")
+        else:
+            self.active_coin = rollback_state["active_coin"]
+            self.active_executor_id = rollback_state["active_executor_id"]
+            self._active_executor_notional = rollback_state[
+                "active_executor_notional"
+            ]
+            self._next_allocation_quote = rollback_state[
+                "next_allocation_quote"
+            ]
+            self.last_switch_time = rollback_state["last_switch_time"]
+            self.last_grid_creation_time = rollback_state[
+                "last_grid_creation_time"
+            ]
+            if rollback_state["last_grid_price_present"]:
+                self.last_grid_price[symbol] = rollback_state[
+                    "last_grid_price"
+                ]
+            else:
+                self.last_grid_price.pop(symbol, None)
+            if rollback_state["coin_performance_present"]:
+                self.coin_performance[symbol] = rollback_state[
+                    "coin_performance"
+                ]
+            else:
+                self.coin_performance.pop(symbol, None)
+            high_water_marks = getattr(
+                self.professional_risk_manager,
+                "position_high_water_marks",
+                {},
+            )
+            if rollback_state["high_water_mark_present"]:
+                high_water_marks[symbol] = rollback_state["high_water_mark"]
+            else:
+                high_water_marks.pop(symbol, None)
+            if rollback_state["entry_price_present"]:
+                self.entry_prices[symbol] = rollback_state["entry_price"]
+            else:
+                self.entry_prices.pop(symbol, None)
+            entry_price_store = getattr(self, "entry_price_store", None)
+            entry_price_record = rollback_state["entry_price_store_record"]
+            if entry_price_store:
+                try:
+                    if entry_price_record is not None:
+                        entry_price_store.save(
+                            symbol,
+                            entry_price_record["price"],
+                            executor_id=entry_price_record["executor_id"],
+                            timestamp=entry_price_record["timestamp"],
+                        )
+                    else:
+                        entry_price_store.delete(symbol)
+                except Exception as exc:
+                    self.logger().error(
+                        "[CREATE_ROLLBACK] pair=%s failed to restore entry "
+                        "metadata: %s",
+                        symbol,
+                        exc,
+                    )
+        for timestamps in (
+            getattr(self, "_executor_creation_times", None),
+            getattr(self, "_executor_creation_timestamps", None),
+        ):
+            if isinstance(timestamps, dict):
+                timestamps.pop(executor_id, None)
+        self.logger().error(
+            "[CREATE_ROLLBACK] pair=%s executor_id=%s "
+            "reason=PERSISTENCE_FAILED",
+            symbol,
+            executor_id,
+        )
+        return True
+
+    def commit_create_action(self, action) -> None:
+        """Discard rollback metadata after the orchestrator has started the action."""
+        executor_config = getattr(action, "executor_config", None)
+        executor_id = getattr(executor_config, "id", None)
+        states = getattr(self, "_pending_create_rollback_states", None)
+        if executor_id and isinstance(states, dict):
+            states.pop(executor_id, None)
 
     def _score_entry_quality(self, symbol: str) -> float:
         try:
@@ -8867,6 +9233,7 @@ class MultiCoinGridController(ControllerBase):
         symbol: str,
         size: Decimal,
         raw_available_balance: Decimal,
+        grid_action=None,
     ) -> Optional[Decimal]:
         """Apply final fail-closed risk, bucket and balance checks to the exact proposed size."""
         if not self._professional_risk_allows(symbol):
@@ -8887,16 +9254,57 @@ class MultiCoinGridController(ControllerBase):
             self.logger().warning("⚠️  Session edge check failed: %s", exc)
             return None
 
-        fits, limited = self._slot_fits_risk_budget(symbol, size)
-        if not fits:
-            self._release_capital_skipped_monitoring(symbol)
-            return None
-        size = limited
+        final_risk_size = size
+        if grid_action is not None and self._cap_aware_reservation_enabled():
+            try:
+                theoretical, reservation, minimum_grid = self._reservation_for_grid_action(
+                    grid_action
+                )
+            except ValueError as exc:
+                self.logger().warning(
+                    "[CAP_AWARE_REJECTED] symbol=%s binding_limit=PLAN "
+                    "reason=INVALID_RESERVATION detail=%s",
+                    symbol,
+                    exc,
+                )
+                return None
+            if theoretical < minimum_grid:
+                self.logger().info(
+                    "[CAP_AWARE_REJECTED] symbol=%s binding_limit=MINIMUM_GRID "
+                    "required_grid_budget=%s available_grid_budget=%s "
+                    "rejection_reason=INSUFFICIENT_THEORETICAL_GRID",
+                    symbol,
+                    minimum_grid,
+                    theoretical,
+                )
+                return None
+            limited, binding = self._limit_slot_to_risk_budget(symbol, reservation)
+            if limited < reservation:
+                self._emit_risk_budget_denial(symbol, limited, reservation, binding)
+                self.logger().info(
+                    "[CAP_AWARE_REJECTED] symbol=%s binding_limit=%s "
+                    "required_grid_budget=%s required_financial_reservation=%s "
+                    "available_headroom=%s rejection_reason=INSUFFICIENT_RISK_BUDGET",
+                    symbol,
+                    binding or "risk",
+                    theoretical,
+                    reservation,
+                    limited,
+                )
+                self._release_capital_skipped_monitoring(symbol)
+                return None
+            final_risk_size = reservation
+        else:
+            fits, limited = self._slot_fits_risk_budget(symbol, size)
+            if not fits:
+                self._release_capital_skipped_monitoring(symbol)
+                return None
+            final_risk_size = limited
 
         try:
             decision = self.entry_gateway.can_enter(
                 symbol=symbol,
-                requested_notional=size,
+                requested_notional=final_risk_size,
                 now=self.market_data_provider.time(),
                 quality_score=int(self._quality_score),
             )
@@ -8910,7 +9318,7 @@ class MultiCoinGridController(ControllerBase):
         metrics = self._entry_market_metrics(symbol)
         try:
             bucket_ok, bucket_reason = self.bucket_tracker.can_add(
-                symbol, float(size), metrics=metrics
+                symbol, float(final_risk_size), metrics=metrics
             )
             if not bucket_ok:
                 self.logger().info("🪣 Bucket cap %s: %s", symbol, bucket_reason)
@@ -8921,14 +9329,18 @@ class MultiCoinGridController(ControllerBase):
 
         budget_check = self.budget_allocator.check_budget(
             total_balance=raw_available_balance,
-            required_quote=size,
+            required_quote=final_risk_size,
             symbol=symbol,
         )
         if not budget_check.is_allowed:
             self.logger().warning("🚫 Budget check failed for %s: %s", symbol, budget_check.reason)
             return None
 
-        return size
+        return (
+            size
+            if grid_action is not None and self._cap_aware_reservation_enabled()
+            else final_risk_size
+        )
 
     def _risk_budget_admits_slot(self, symbol: str) -> bool:
         """
@@ -8936,15 +9348,39 @@ class MultiCoinGridController(ControllerBase):
         never exceed the risk headroom, so a coin whose headroom is below the minimum viable slot
         is unfundable regardless of sizing and must not be selected.
         """
-        headroom, binding = self._limit_slot_to_risk_budget(symbol, Decimal("Infinity"))
-        minimum = Decimal(str(self.config.min_order_amount_quote)) * MIN_VIABLE_LEVELS
-        if headroom >= minimum:
+        preview = self._minimum_cap_aware_reservation(symbol)
+        if preview is None:
+            self._emit_risk_budget_denial(
+                symbol, Decimal("0"), Decimal("0"), "unverifiable_grid_plan"
+            )
+            return False
+        minimum_grid, minimum_reservation = preview
+        headroom, binding = self._limit_slot_to_risk_budget(symbol, minimum_reservation)
+        if headroom >= minimum_reservation:
             return True
-        self._emit_risk_budget_denial(symbol, headroom, minimum, binding)
+        if self._cap_aware_reservation_enabled() and should_log(
+            f"cap_aware_rejected_{symbol}", interval_sec=60
+        ):
+            self.logger().info(
+                "[CAP_AWARE_REJECTED] symbol=%s bucket=%s binding_limit=%s "
+                "required_grid_budget=%s required_financial_reservation=%s "
+                "available_headroom=%s rejection_reason=INSUFFICIENT_RISK_BUDGET",
+                symbol,
+                self.bucket_tracker.profile_for(
+                    symbol,
+                    self._entry_market_metrics(symbol),
+                ).bucket.value,
+                binding or "risk",
+                minimum_grid,
+                minimum_reservation,
+                headroom,
+            )
+        self._emit_risk_budget_denial(symbol, headroom, minimum_reservation, binding)
         if should_log(f"capital_precheck_{symbol}", interval_sec=300):
             self.logger().info(
-                f"CAPITAL PRECHECK {symbol}: {binding or 'risk'} headroom {headroom:.2f} < minimum viable "
-                f"{minimum:.2f} {self.config.quote_asset} - trying next candidate"
+                f"CAPITAL PRECHECK {symbol}: {binding or 'risk'} headroom {headroom:.2f} "
+                f"< minimum commitment {minimum_reservation:.2f} {self.config.quote_asset} "
+                f"(minimum grid {minimum_grid:.2f}) - trying next candidate"
             )
         return False
 
@@ -13284,47 +13720,72 @@ class MultiCoinGridController(ControllerBase):
 
         trade_amount_quote = total_amount_quote if total_amount_quote is not None else Decimal(
             str(self.config.total_amount_quote))
+        executor_timestamp = self.market_data_provider.time()
+        executor_open_order_cap = self._executor_open_order_cap(executor_timestamp)
+        cap_aware_enabled = self._cap_aware_reservation_enabled()
+        cap_plan = None
 
         # ============================================================
         # AUTO-ADJUST GRID LEVELS TO MEET MINIMUM ORDER SIZE
         # ============================================================
         min_order = Decimal(str(self.config.min_order_amount_quote))
         original_num_grids = num_grids
-        per_level_amount = trade_amount_quote / Decimal(str(num_grids))
-
-        # Auto-reduce grid levels if per-level amount is too small
-        if per_level_amount < min_order:
-            # Calculate max feasible grid levels: trade_amount / min_order
-            max_feasible_grids = int(trade_amount_quote / min_order)
-
-            if max_feasible_grids >= 1:
-                num_grids = max_feasible_grids
-                per_level_amount = trade_amount_quote / Decimal(str(num_grids))
-                self.logger().warning(
-                    f"⚠️ {symbol}: Auto-reduced grid levels {original_num_grids} → {num_grids} "
-                    f"(per-level: €{per_level_amount:.2f} >= min €{min_order})"
+        if not cap_aware_enabled:
+            per_level_amount = trade_amount_quote / Decimal(str(num_grids))
+            if per_level_amount < min_order:
+                max_feasible_grids = int(trade_amount_quote / min_order)
+                if max_feasible_grids >= 1:
+                    num_grids = max_feasible_grids
+                    per_level_amount = trade_amount_quote / Decimal(str(num_grids))
+                else:
+                    self.logger().error(
+                        f"❌ {symbol} LONG grid REJECTED: trade amount €{trade_amount_quote:.2f} "
+                        f"< min_order_amount €{min_order}!"
+                    )
+                    return None
+        if cap_aware_enabled:
+            try:
+                rules = self.connector.trading_rules[symbol]
+                cap_plan = calculate_grid_plan(
+                    total_amount_quote=trade_amount_quote,
+                    min_order_amount_quote=min_order,
+                    min_notional_size=rules.min_notional_size,
+                    min_base_amount_increment=rules.min_base_amount_increment,
+                    min_price_increment=rules.min_price_increment,
+                    start_price=start_price,
+                    end_price=end_price,
+                    min_spread_between_orders=Decimal(str(min_spread_per_level_pct / 100)),
+                    price=current_price,
+                    planned_levels=num_grids,
+                    buy_cap=executor_open_order_cap,
                 )
-            else:
-                # Even 1 grid level is not enough - reject
-                self.logger().error(
-                    f"❌ {symbol} LONG grid REJECTED: trade amount €{trade_amount_quote:.2f} "
-                    f"< min_order_amount €{min_order}!\n"
-                    f"   📊 Breakdown: total={trade_amount_quote}, min_order={min_order}\n"
-                    f"   🔧 FIX: Increase 'total_amount_quote' or reduce 'max_simultaneous_coins'"
+            except Exception as exc:
+                self.logger().warning(
+                    "[CAP_AWARE_REJECTED] symbol=%s binding_limit=GRID_PLAN "
+                    "reason=UNVERIFIABLE_QUANTIZATION detail=%s",
+                    symbol,
+                    exc,
                 )
                 return None
 
-        # Legacy validation (should not trigger anymore due to auto-adjust above)
-        if per_level_amount < min_order:
-            self.logger().error(
-                f"❌ {symbol} LONG grid REJECTED: per-level amount €{per_level_amount:.2f} "
-                f"< min_order_amount €{min_order}!\n"
-                f"   📊 Breakdown: total={trade_amount_quote}, levels={num_grids}, "
-                f"per_level={per_level_amount:.2f}\n"
-                f"   🔧 FIX: Increase 'risk_max_balance_per_trade_pct' in config, "
-                f"or reduce 'max_simultaneous_coins' or 'num_grids'"
+        if cap_aware_enabled:
+            num_grids = cap_plan.level_count
+            per_level_amount = cap_plan.quote_amount_per_level
+        if cap_aware_enabled and num_grids < int(MIN_VIABLE_LEVELS):
+            self.logger().info(
+                "[CAP_AWARE_REJECTED] symbol=%s binding_limit=MINIMUM_GRID "
+                "required_grid_budget=%s available_grid_budget=%s "
+                "rejection_reason=INSUFFICIENT_QUANTIZED_LEVELS",
+                symbol,
+                cap_plan.minimum_grid_budget,
+                trade_amount_quote,
             )
             return None
+        if cap_aware_enabled and num_grids != original_num_grids:
+            self.logger().warning(
+                f"⚠️ {symbol}: Quantized grid levels {original_num_grids} → {num_grids} "
+                f"(per-level: €{per_level_amount:.4f})"
+            )
 
         # Resolve regime-specific timeouts (regime_timeouts config block)
         regime_fill_sec, regime_progress_sec = self._get_regime_timeouts()
@@ -13427,8 +13888,6 @@ class MultiCoinGridController(ControllerBase):
             time_limit_order_type=OrderType.LIMIT   # LIMIT for lower fees (0.20% vs 0.35%)
         )
 
-        executor_timestamp = self.market_data_provider.time()
-        executor_open_order_cap = self._executor_open_order_cap(executor_timestamp)
         decision_telemetry_config = self._decision_telemetry_config()
         grid_config = GridExecutorConfig(
             timestamp=executor_timestamp,
@@ -13457,6 +13916,38 @@ class MultiCoinGridController(ControllerBase):
             # Story D1: Use adaptive timeout (volatility-adjusted)
             # Regime-aware: no_fill and no_progress come from regime_timeouts block
             custom_info={
+                "cap_aware_reservation_enabled": cap_aware_enabled,
+                "financial_reservation": str(
+                    cap_plan.financial_reservation
+                    if cap_plan is not None
+                    else trade_amount_quote
+                ),
+                "minimum_grid_budget": str(
+                    cap_plan.minimum_grid_budget
+                    if cap_plan is not None
+                    else min_order * MIN_VIABLE_LEVELS
+                ),
+                "theoretical_grid_budget": str(trade_amount_quote),
+                "effective_buy_cap": cap_plan.executable_buy_levels
+                if cap_plan is not None else executor_open_order_cap,
+                "executable_buy_levels": (
+                    cap_plan.executable_buy_levels
+                    if cap_plan is not None
+                    else num_grids
+                ),
+                "quote_per_level": str(
+                    cap_plan.quote_amount_per_level
+                    if cap_plan is not None
+                    else per_level_amount
+                ),
+                "buy_level_commitments": {
+                    f"L{index}": str(amount)
+                    for index, amount in enumerate(
+                        cap_plan.level_quote_amounts
+                        if cap_plan is not None
+                        else (per_level_amount for _ in range(num_grids))
+                    )
+                },
                 "controller_entry_price": str(current_price),
                 "planned_grid_levels": num_grids,
                 "no_fill_timeout_sec": adaptive_timeout_sec,  # D1: Dynamic timeout (regime-aware base)
@@ -13866,9 +14357,12 @@ class MultiCoinGridController(ControllerBase):
                         pair_exposure = self.current_exposure_per_coin.get(
                             self.active_coin, Decimal("0")
                         )
+                        grid_budget = Decimal(
+                            str(getattr(executor_info.config, "total_amount_quote", 0) or 0)
+                        )
                         status.append(
-                            f"║ Open Position: {qs}{position_display} | Reserved Exposure: "
-                            f"{qs}{pair_exposure:.2f} ║"
+                            f"║ Open Position: {qs}{position_display} | Grid Budget: "
+                            f"{qs}{grid_budget:.2f} | Reserved: {qs}{pair_exposure:.2f} ║"
                         )
                         if filled > 0:
                             status.append(f"║ 📊 Volume Traded: {qs}{filled:.2f}                              ║")
