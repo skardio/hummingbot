@@ -141,9 +141,51 @@ class GridExecutor(ExecutorBase):
         self._cancelled_open_fill_base_by_order: Dict[str, Decimal] = {}
         self._cancelled_open_fill_cost_by_order: Dict[str, Decimal] = {}
         self._retired_open_orders: Dict[str, TrackedOrder] = {}
+        self._retired_open_order_ids: set = set()
         self._late_open_fill_keys: set = set()
+        self._late_open_fill_ids_by_fingerprint: Dict[str, set] = {}
         self._held_residual_cost_quote = Decimal("0")
         initial_info = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
+        self._filled_orders = copy.deepcopy(
+            initial_info.get("filled_orders", [])
+        )
+        self._open_order_submission_sequence = {
+            str(order_id): int(sequence)
+            for order_id, sequence in initial_info.get(
+                "open_order_submission_sequence", {}
+            ).items()
+            if order_id
+        }
+        persisted_retired_ids = {
+            str(order_id)
+            for order_id in initial_info.get("retired_open_order_ids", [])
+            if order_id
+        }
+        self._retired_open_order_ids = persisted_retired_ids
+        for payload in self._filled_orders:
+            if not isinstance(payload, dict):
+                continue
+            self._remember_snapshot_fill_keys(payload)
+            if (
+                str(payload.get("client_order_id") or "")
+                not in self._retired_open_order_ids
+            ):
+                continue
+            order_id = str(payload["client_order_id"])
+            gross_base = Decimal(str(payload.get("executed_amount_base", 0) or 0))
+            fee_base, _fee_quote = self._payload_order_fees(payload)
+            _fee_base, quote_fee = self._payload_order_fees(payload)
+            if not self.config.deduct_base_fees:
+                fee_base = Decimal("0")
+            net_base = max(Decimal("0"), gross_base - fee_base)
+            gross_quote = Decimal(str(
+                payload.get("executed_amount_quote", 0) or 0
+            ))
+            cost_quote = gross_quote + quote_fee
+            self._cancelled_open_fill_base_by_order[order_id] = net_base
+            self._cancelled_open_fill_cost_by_order[order_id] = cost_quote
+            self._cancelled_open_fill_base += net_base
+            self._cancelled_open_fill_cost_quote += cost_quote
         self._entry_custom_info_snapshot = copy.deepcopy({
             key: value
             for key, value in initial_info.items()
@@ -403,8 +445,22 @@ class GridExecutor(ExecutorBase):
             self._cancelled_open_fill_cost_by_order = {}
         if "_retired_open_orders" not in self.__dict__:
             self._retired_open_orders = {}
+        if "_retired_open_order_ids" not in self.__dict__:
+            initial = custom_info.get("retired_open_order_ids", [])
+            self._retired_open_order_ids = {
+                str(order_id) for order_id in initial if order_id
+            }
+        if "_late_open_fill_ids_by_fingerprint" not in self.__dict__:
+            self._late_open_fill_ids_by_fingerprint = {}
+        if "_open_order_submission_sequence" not in self.__dict__:
+            self._open_order_submission_sequence = dict(
+                custom_info.get("open_order_submission_sequence", {})
+            )
         if "_late_open_fill_keys" not in self.__dict__:
             self._late_open_fill_keys = set()
+        for payload in getattr(self, "_filled_orders", []):
+            if isinstance(payload, dict):
+                self._remember_snapshot_fill_keys(payload)
 
     def _configured_open_order_cap(self) -> Optional[int]:
         value = getattr(getattr(self, "config", None), "max_executed_open_orders", None)
@@ -453,7 +509,12 @@ class GridExecutor(ExecutorBase):
         self._sync_executed_open_order_ids()
         active = self._active_open_orders()
         active_ids = {order.order_id for order in active}
-        reserved_ids = active_ids - self._executed_open_order_ids
+        uncertain_retired_ids = (
+            self._retired_open_order_ids - self._executed_open_order_ids
+        )
+        reserved_ids = (
+            active_ids | uncertain_retired_ids
+        ) - self._executed_open_order_ids
         return len(self._executed_open_order_ids), len(active), len(reserved_ids)
 
     def _emit_decision_telemetry(
@@ -2861,10 +2922,25 @@ class GridExecutor(ExecutorBase):
             order_candidate.price = quantized_price
         custom = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
         commitments = custom.get("buy_level_commitments")
-        if custom.get("cap_aware_reservation_enabled") is True and isinstance(commitments, dict):
+        if (
+            level.side == TradeType.BUY
+            and custom.get("cap_aware_reservation_enabled") is True
+        ):
+            if not isinstance(commitments, dict):
+                self.logger().warning(
+                    "[CAP_AWARE_REJECTED] pair=%s level=%s "
+                    "reason=MISSING_LEVEL_COMMITMENTS",
+                    self.config.trading_pair,
+                    level.id,
+                )
+                return
             commitment = commitments.get(level.id)
-            if commitment is not None:
+            try:
+                if commitment is None:
+                    raise ValueError("level commitment missing")
                 planned_quote = Decimal(str(commitment))
+                if not planned_quote.is_finite() or planned_quote <= 0:
+                    raise ValueError("level commitment invalid")
                 actual_quote = order_candidate.amount * order_candidate.price
                 if actual_quote > planned_quote:
                     self.logger().warning(
@@ -2876,6 +2952,15 @@ class GridExecutor(ExecutorBase):
                         planned_quote,
                     )
                     return
+            except (InvalidOperation, TypeError, ValueError) as exc:
+                self.logger().warning(
+                    "[CAP_AWARE_REJECTED] pair=%s level=%s "
+                    "reason=INVALID_LEVEL_COMMITMENT detail=%s",
+                    self.config.trading_pair,
+                    level.id,
+                    exc,
+                )
+                return
         if order_candidate.amount > 0:
             colliding_order_id = self._colliding_open_buy_order_id(level, order_candidate.price)
             if colliding_order_id is not None:
@@ -2907,6 +2992,25 @@ class GridExecutor(ExecutorBase):
             )
             if order_id:
                 level.active_open_order = TrackedOrder(order_id=order_id)
+                submission_sequences = getattr(
+                    self,
+                    "_open_order_submission_sequence",
+                    {},
+                )
+                if not isinstance(submission_sequences, dict):
+                    submission_sequences = {}
+                    self._open_order_submission_sequence = (
+                        submission_sequences
+                    )
+                submission_sequence = (
+                    max(
+                        submission_sequences.values(),
+                        default=0,
+                    ) + 1
+                )
+                submission_sequences[order_id] = (
+                    submission_sequence
+                )
                 self._ensure_pending_open_order_prices()[order_id] = (level.id, order_candidate.price)
                 self.max_open_creation_timestamp = self._strategy.current_timestamp
                 self.logger().debug(f"Executor ID: {self.config.id} - Placing open order {order_id}")
@@ -3968,13 +4072,29 @@ class GridExecutor(ExecutorBase):
         configured_cap = self._configured_open_order_cap()
         if configured_cap is None:
             return []
-        executed_count, _, _ = self._buy_cap_counts()
-        if executed_count < configured_cap:
+        executed_count, _, reserved_count = self._buy_cap_counts()
+        overflow = executed_count + reserved_count - configured_cap
+        if overflow <= 0:
             return []
-        return [
-            order.order_id for order in self._active_open_orders()
+        unexecuted_active = [
+            order for order in self._active_open_orders()
             if order.order_id not in self._executed_open_order_ids
         ]
+
+        def submission_order(order):
+            sequence = int(
+                self._open_order_submission_sequence.get(
+                    order.order_id, 0
+                )
+            )
+            return (
+                1 if sequence > 0 else 0,
+                sequence,
+                float(order.creation_timestamp or 0),
+            )
+
+        unexecuted_active.sort(key=submission_order, reverse=True)
+        return [order.order_id for order in unexecuted_active[:overflow]]
 
     def get_close_orders_to_create(self):
         """
@@ -5048,6 +5168,10 @@ class GridExecutor(ExecutorBase):
             "executed_open_order_ids": sorted(self._executed_open_order_ids),
             "executed_open_order_count": len(self._executed_open_order_ids),
             "reserved_open_order_count": self._buy_cap_counts()[2],
+            "retired_open_order_ids": sorted(self._retired_open_order_ids),
+            "open_order_submission_sequence": dict(
+                self._open_order_submission_sequence
+            ),
             "configured_buy_cap": self._configured_open_order_cap(),
             "buy_cap_config_version": initial_info.get("buy_cap_config_version"),
         }
@@ -5361,6 +5485,7 @@ class GridExecutor(ExecutorBase):
         return (
             order_id in getattr(self, "_canceled_orders", ())
             or order_id in getattr(self, "_failed_orders", ())
+            or order_id in getattr(self, "_retired_open_order_ids", ())
         )
 
     # Class-level defaults: executors built without __init__ (tests, subclasses) stay safe
@@ -5794,6 +5919,7 @@ class GridExecutor(ExecutorBase):
             if event.order_id == level.active_open_order.order_id:
                 open_order = level.active_open_order
                 self._retired_open_orders[open_order.order_id] = open_order
+                self._retired_open_order_ids.add(open_order.order_id)
                 self._record_retired_open_fill(open_order.order_id)
                 self._canceled_orders.append(level.active_open_order.order_id)
                 self.max_open_creation_timestamp = 0
@@ -5881,21 +6007,43 @@ class GridExecutor(ExecutorBase):
             return False
         try:
             executed = Decimal(str(getattr(order, "executed_amount_base", 0) or 0))
-            fee_base = (
-                tracked.cum_fees_base
-                if self._open_fee_in_base
-                else Decimal("0")
-            )
+            payload = order.to_json()
+            fee_base, _fee_quote = self._payload_order_fees(payload)
+            if not (payload.get("order_fills") or {}):
+                try:
+                    fee_base = Decimal(str(
+                        payload.get("cumulative_fee_paid_base", "")
+                        or tracked.cum_fees_base
+                    ))
+                except (AttributeError, InvalidOperation, TypeError, ValueError):
+                    fee_base = Decimal("0")
+            if self.config.deduct_base_fees and fee_base > 0:
+                self._open_fee_in_base = True
+            elif not self.config.deduct_base_fees:
+                fee_base = Decimal("0")
             net = max(Decimal("0"), executed - fee_base)
             previous = self._cancelled_open_fill_base_by_order.get(
                 order_id, Decimal("0")
             )
-            cumulative_cost = net * tracked.average_executed_price
+            self._remember_snapshot_fill_keys(payload)
+            cumulative_quote = Decimal(str(
+                payload.get("executed_amount_quote", 0) or 0
+            ))
+            _fee_base, cumulative_quote_fee = self._payload_order_fees(
+                payload
+            )
+            cumulative_cost = (
+                cumulative_quote + cumulative_quote_fee
+                if cumulative_quote > 0
+                else net * tracked.average_executed_price
+            )
             previous_cost = self._cancelled_open_fill_cost_by_order.get(
                 order_id, Decimal("0")
             )
         except (AttributeError, InvalidOperation, TypeError, ValueError):
             return False
+        if executed > 0:
+            self._executed_open_order_ids.add(order_id)
         if net <= previous:
             return False
         delta = net - previous
@@ -5909,25 +6057,19 @@ class GridExecutor(ExecutorBase):
     def _record_late_retired_open_fill(self, event: OrderFilledEvent) -> bool:
         self._ensure_buy_cap_state()
         order_id = str(event.order_id)
-        tracked = self._retired_open_orders.get(order_id)
-        if tracked is None and (
+        if (
+            order_id not in self._retired_open_order_ids
+            and order_id not in self._retired_open_orders
+        ) and (
             order_id not in self._canceled_orders
             and order_id not in self._failed_orders
         ):
             return False
 
         exchange_trade_id = str(getattr(event, "exchange_trade_id", "") or "")
-        fill_key = (
-            f"{order_id}:{exchange_trade_id}"
-            if exchange_trade_id
-            else (
-                f"{order_id}:{event.timestamp}:{event.price}:"
-                f"{event.amount}"
-            )
-        )
-        if fill_key in self._late_open_fill_keys:
+        fill_key, _fingerprint = self._claim_event_fill(event)
+        if fill_key is None:
             return False
-        self._late_open_fill_keys.add(fill_key)
         if self._record_retired_open_fill(order_id):
             return True
 
@@ -5948,15 +6090,21 @@ class GridExecutor(ExecutorBase):
             elif flat_fee.token == quote_asset:
                 quote_fee += fee_amount
         percent = Decimal(str(getattr(fee, "percent", 0) or 0))
-        if base_fee == 0 and quote_fee == 0 and percent > 0:
+        if percent > 0:
             percent_token = getattr(fee, "percent_token", None)
             if percent_token == base_asset:
-                base_fee = amount * percent
-            else:
-                quote_fee = amount * price * percent
-        net = max(Decimal("0"), amount - base_fee)
+                base_fee += amount * percent
+            elif percent_token in (None, "", quote_asset):
+                quote_fee += amount * price * percent
+        inventory_base_fee = (
+            base_fee
+            if self.config.deduct_base_fees
+            else Decimal("0")
+        )
+        net = max(Decimal("0"), amount - inventory_base_fee)
         if net <= 0:
             return True
+        gross_quote = amount * price
 
         self._cancelled_open_fill_base_by_order[order_id] = (
             self._cancelled_open_fill_base_by_order.get(
@@ -5964,11 +6112,11 @@ class GridExecutor(ExecutorBase):
             ) + net
         )
         self._cancelled_open_fill_base += net
-        self._cancelled_open_fill_cost_quote += net * price
+        self._cancelled_open_fill_cost_quote += gross_quote + quote_fee
         self._cancelled_open_fill_cost_by_order[order_id] = (
             self._cancelled_open_fill_cost_by_order.get(
                 order_id, Decimal("0")
-            ) + net * price
+            ) + gross_quote + quote_fee
         )
 
         existing = next(
@@ -5979,7 +6127,6 @@ class GridExecutor(ExecutorBase):
             ),
             None,
         )
-        gross_quote = amount * price
         if existing is None:
             existing = {
                 "client_order_id": order_id,
@@ -5987,6 +6134,7 @@ class GridExecutor(ExecutorBase):
                 "trade_type": TradeType.BUY.name,
                 "executed_amount_base": "0",
                 "executed_amount_quote": "0",
+                "cumulative_fee_paid_base": "0",
                 "cumulative_fee_paid_quote": "0",
                 "order_fills": {},
             }
@@ -6002,7 +6150,14 @@ class GridExecutor(ExecutorBase):
             Decimal(str(existing.get("cumulative_fee_paid_quote", 0)))
             + quote_fee + base_fee * price
         )
+        existing["cumulative_fee_paid_base"] = str(
+            Decimal(str(existing.get("cumulative_fee_paid_base", 0)))
+            + base_fee
+        )
         existing.setdefault("order_fills", {})[fill_key] = {
+            "fill_timestamp": self._normalized_fill_timestamp(
+                event.timestamp
+            ),
             "fill_price": str(price),
             "fill_base_amount": str(amount),
             "fill_quote_amount": str(gross_quote),
@@ -6012,6 +6167,7 @@ class GridExecutor(ExecutorBase):
                 "percent_token": getattr(fee, "percent_token", None),
                 "flat_fees": flat_fee_payload,
             },
+            "trade_id": exchange_trade_id,
         }
         self.logger().info(
             "[LATE_OPEN_FILL_RETAINED] pair=%s order_id=%s base=%s "
@@ -6019,9 +6175,115 @@ class GridExecutor(ExecutorBase):
             self.config.trading_pair,
             order_id,
             net,
-            net * price,
+            gross_quote + quote_fee,
         )
         return True
+
+    @staticmethod
+    def _normalized_fill_timestamp(timestamp) -> str:
+        value = Decimal(str(timestamp))
+        if value < Decimal("1000000000000"):
+            value *= Decimal("1000")
+        return str(int(value))
+
+    @classmethod
+    def _fill_fingerprint(
+        cls,
+        order_id: str,
+        timestamp,
+        price,
+        amount,
+    ) -> str:
+        return (
+            f"{order_id}:fill:{cls._normalized_fill_timestamp(timestamp)}:"
+            f"{Decimal(str(price)).normalize()}:{Decimal(str(amount)).normalize()}"
+        )
+
+    def _remember_snapshot_fill_keys(self, payload: Dict) -> None:
+        order_id = str(payload.get("client_order_id") or "")
+        if not order_id:
+            return
+        for key, fill in (payload.get("order_fills") or {}).items():
+            if not isinstance(fill, dict):
+                continue
+            raw_key = str(key or "")
+            trade_id = str(
+                fill.get("trade_id")
+                or fill.get("exchange_trade_id")
+                or ""
+            )
+            if not trade_id and not raw_key.startswith(f"{order_id}:fill:"):
+                trade_id = raw_key
+            if trade_id:
+                self._late_open_fill_keys.add(
+                    f"{order_id}:trade:{trade_id}"
+                )
+            timestamp = fill.get("fill_timestamp")
+            price = fill.get("fill_price")
+            amount = fill.get("fill_base_amount")
+            if timestamp is not None and price is not None and amount is not None:
+                fingerprint = self._fill_fingerprint(
+                    order_id, timestamp, price, amount
+                )
+                self._late_open_fill_keys.add(fingerprint)
+                self._late_open_fill_ids_by_fingerprint.setdefault(
+                    fingerprint, set()
+                ).add(trade_id)
+            elif (
+                not trade_id
+                and raw_key.startswith(f"{order_id}:fill:")
+            ):
+                self._late_open_fill_keys.add(raw_key)
+                self._late_open_fill_ids_by_fingerprint.setdefault(
+                    raw_key, set()
+                ).add("")
+
+    def _claim_event_fill(
+        self,
+        event: OrderFilledEvent,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        order_id = str(event.order_id)
+        trade_id = str(getattr(event, "exchange_trade_id", "") or "")
+        fingerprint = self._fill_fingerprint(
+            order_id, event.timestamp, event.price, event.amount
+        )
+        trade_key = (
+            f"{order_id}:trade:{trade_id}"
+            if trade_id
+            else None
+        )
+        if trade_key in self._late_open_fill_keys:
+            return None, fingerprint
+
+        seen_trade_ids = self._late_open_fill_ids_by_fingerprint.setdefault(
+            fingerprint, set()
+        )
+        if trade_id:
+            if "" in seen_trade_ids:
+                self._late_open_fill_keys.add(trade_key)
+                seen_trade_ids.add(trade_id)
+                return None, fingerprint
+            seen_trade_ids.add(trade_id)
+            self._late_open_fill_keys.add(trade_key)
+            self._late_open_fill_keys.add(fingerprint)
+            return trade_key, fingerprint
+        if seen_trade_ids or fingerprint in self._late_open_fill_keys:
+            return None, fingerprint
+        seen_trade_ids.add("")
+        self._late_open_fill_keys.add(fingerprint)
+        return fingerprint, fingerprint
+
+    def _event_fill_keys(self, event: OrderFilledEvent) -> set:
+        order_id = str(event.order_id)
+        keys = {
+            self._fill_fingerprint(
+                order_id, event.timestamp, event.price, event.amount
+            )
+        }
+        trade_id = str(getattr(event, "exchange_trade_id", "") or "")
+        if trade_id:
+            keys.add(f"{order_id}:trade:{trade_id}")
+        return keys
 
     def _record_executor_close_fill(self, tracked_order) -> Decimal:
         """Retain completed/cancelled executor-level SELL quantity for replacement sizing."""
@@ -6186,6 +6448,7 @@ class GridExecutor(ExecutorBase):
                 self._retired_open_orders[event.order_id] = (
                     level.active_open_order
                 )
+                self._retired_open_order_ids.add(event.order_id)
                 self._record_retired_open_fill(event.order_id)
                 self._failed_orders.append(level.active_open_order.order_id)
                 self.max_open_creation_timestamp = 0
@@ -6475,14 +6738,74 @@ class GridExecutor(ExecutorBase):
         for order in orders:
             if order["trade_type"] != TradeType.BUY.name:
                 continue
-            base_asset = order["trading_pair"].split("-")[0]
-            for fill in (order.get("order_fills") or {}).values():
-                for flat_fee in (fill.get("fee") or {}).get("flat_fees") or []:
-                    if flat_fee.get("token") == base_asset:
-                        amount = Decimal(str(flat_fee["amount"]))
-                        fee_base += amount
-                        fee_quote += amount * Decimal(str(fill["fill_price"]))
+            base_amount, _quote_fee = self._payload_order_fees(order)
+            executed_base = Decimal(str(
+                order.get("executed_amount_base", 0) or 0
+            ))
+            executed_quote = Decimal(str(
+                order.get("executed_amount_quote", 0) or 0
+            ))
+            average_price = (
+                executed_quote / executed_base
+                if executed_base > 0
+                else Decimal("0")
+            )
+            fee_base += base_amount
+            fee_quote += base_amount * average_price
         return fee_base, fee_quote
+
+    def _payload_order_fees(
+        self,
+        payload: Dict,
+    ) -> Tuple[Decimal, Decimal]:
+        """Return base- and quote-token fees without cross-token conversion."""
+        base_asset, quote_asset = payload["trading_pair"].split("-")
+        base_fee = quote_fee = Decimal("0")
+        fills = payload.get("order_fills") or {}
+        if not fills:
+            executed_base = Decimal(str(
+                payload.get("executed_amount_base", 0) or 0
+            ))
+            executed_quote = Decimal(str(
+                payload.get("executed_amount_quote", 0) or 0
+            ))
+            average_price = (
+                executed_quote / executed_base
+                if executed_base > 0
+                else Decimal("0")
+            )
+            base_fee = Decimal(str(
+                payload.get("cumulative_fee_paid_base", 0) or 0
+            ))
+            cumulative_quote_fee = Decimal(str(
+                payload.get("cumulative_fee_paid_quote", 0) or 0
+            ))
+            quote_fee = max(
+                Decimal("0"),
+                cumulative_quote_fee - base_fee * average_price,
+            )
+            return base_fee, quote_fee
+        for fill in fills.values():
+            fee_payload = fill.get("fee") or {}
+            price = Decimal(str(fill.get("fill_price", 0) or 0))
+            amount = Decimal(str(
+                fill.get("fill_base_amount", 0) or 0
+            ))
+            percent = Decimal(str(fee_payload.get("percent", 0) or 0))
+            percent_token = fee_payload.get("percent_token")
+            if percent > 0:
+                if percent_token == base_asset:
+                    base_fee += amount * percent
+                elif percent_token in (None, "", quote_asset):
+                    quote_fee += amount * price * percent
+            for flat_fee in fee_payload.get("flat_fees") or []:
+                token = flat_fee.get("token")
+                fee_amount = Decimal(str(flat_fee.get("amount", 0) or 0))
+                if token == base_asset:
+                    base_fee += fee_amount
+                elif token == quote_asset:
+                    quote_fee += fee_amount
+        return base_fee, quote_fee
 
     def _reset_metrics(self):
         """Helper method to reset all PnL metrics"""

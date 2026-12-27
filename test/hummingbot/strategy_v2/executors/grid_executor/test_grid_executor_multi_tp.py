@@ -670,9 +670,20 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
         self.assertEqual(self.tracked_position(), self.ex.held)
         self.confirm_cancel("BUY-3")  # duplicate cancel event: counted once
         self.assertEqual(self.tracked_position(), Decimal("8.83"))
-        entry1, entry3 = self.buy_levels[0].price, self.buy_levels[2].price
+        entry1 = self.buy_levels[0].price
+        partial_buy = next(
+            order
+            for order in self.executor._filled_orders
+            if order["client_order_id"] == "BUY-3"
+        )
+        _base_fee, quote_fee = self.executor._payload_order_fees(
+            partial_buy
+        )
+        partial_buy_cost = Decimal(
+            str(partial_buy["executed_amount_quote"])
+        ) + quote_fee
         self.assertEqual(self.executor.position_break_even_price,
-                         (Decimal("6.84") * entry1 + Decimal("1.99") * entry3) / Decimal("8.83"))
+                         (Decimal("6.84") * entry1 + partial_buy_cost) / Decimal("8.83"))
         self.assert_reconciles(Decimal("3.23"))
 
         self.fill("SELL-1", Decimal("6.84"))
