@@ -6067,11 +6067,22 @@ class GridExecutor(ExecutorBase):
             return False
 
         exchange_trade_id = str(getattr(event, "exchange_trade_id", "") or "")
+        retired = self._retired_open_orders.get(order_id)
+        cumulative_reconciled = (
+            retired is not None
+            and getattr(retired, "order", None) is not None
+        )
+        if cumulative_reconciled:
+            changed = self._record_retired_open_fill(order_id)
+            if changed:
+                self._claim_event_fill(event)
+                return True
+            self._remember_event_identity(event)
+            return False
+
         fill_key, _fingerprint = self._claim_event_fill(event)
         if fill_key is None:
             return False
-        if self._record_retired_open_fill(order_id):
-            return True
 
         amount = Decimal(str(event.amount))
         price = Decimal(str(event.price))
@@ -6104,6 +6115,7 @@ class GridExecutor(ExecutorBase):
         net = max(Decimal("0"), amount - inventory_base_fee)
         if net <= 0:
             return True
+
         gross_quote = amount * price
 
         self._cancelled_open_fill_base_by_order[order_id] = (
@@ -6178,6 +6190,25 @@ class GridExecutor(ExecutorBase):
             gross_quote + quote_fee,
         )
         return True
+
+    def _remember_event_identity(self, event: OrderFilledEvent) -> None:
+        """Record event identity aliases without adding a fill amount."""
+        trade_id = str(getattr(event, "exchange_trade_id", "") or "")
+        fingerprint = self._fill_fingerprint(
+            str(event.order_id),
+            event.timestamp,
+            event.price,
+            event.amount,
+        )
+        self._late_open_fill_keys.add(fingerprint)
+        seen = self._late_open_fill_ids_by_fingerprint.setdefault(
+            fingerprint, set()
+        )
+        if trade_id:
+            self._late_open_fill_keys.add(
+                f"{event.order_id}:trade:{trade_id}"
+            )
+        seen.add(trade_id)
 
     @staticmethod
     def _normalized_fill_timestamp(timestamp) -> str:
