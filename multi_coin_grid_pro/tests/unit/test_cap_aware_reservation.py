@@ -1102,6 +1102,42 @@ def test_same_fill_without_id_then_with_id_is_processed_once():
     ) == D("1")
 
 
+def test_no_cumulative_data_preserves_b2_after_missing_id_then_b1():
+    from multi_coin_grid_pro.tests.unit.test_min_viable_grid_live import _executor
+
+    executor, _levels = _executor("127.5", open_order_cap=2)
+    executor._retired_open_order_ids.add("BUY-B")
+    executor._canceled_orders.append("BUY-B")
+    executor._record_regime_fill = Mock()
+    executor.get_in_flight_order = Mock(return_value=None)
+    base_event = {
+        "timestamp": 1_798_363_946.204,
+        "order_id": "BUY-B",
+        "trading_pair": "SOL-USDT",
+        "trade_type": TradeType.BUY,
+        "price": D("2"),
+        "amount": D("1"),
+        "trade_fee": SimpleNamespace(
+            percent=D("0"),
+            percent_token=None,
+            flat_fees=[],
+        ),
+    }
+
+    for trade_id in ("", "B1", "B2"):
+        executor.process_order_filled_event(
+            None,
+            executor.connectors["bitget"],
+            SimpleNamespace(**base_event, exchange_trade_id=trade_id),
+        )
+
+    assert executor._cancelled_open_fill_base == D("2")
+    assert D(
+        executor._filled_orders[0]["executed_amount_base"]
+    ) == D("2")
+    assert "B2" in executor._filled_orders[0]["order_fills"]
+
+
 def test_late_retired_fill_accounts_base_and_quote_fees_once():
     from multi_coin_grid_pro.tests.unit.test_min_viable_grid_live import _executor
 
@@ -1696,6 +1732,199 @@ def test_cumulative_snapshot_deduplicates_event_with_different_time_units():
     ) == D("166.73")
 
 
+def test_recovered_snapshot_without_inflight_dedups_199ms_event_and_keeps_b2():
+    from multi_coin_grid_pro.tests.unit.test_min_viable_grid_live import _executor
+
+    filled_snapshot = {
+        "client_order_id": "BUY-B",
+        "trading_pair": "SOL-USDT",
+        "trade_type": TradeType.BUY.name,
+        "executed_amount_base": "166.73",
+        "executed_amount_quote": "166.73",
+        "cumulative_fee_paid_base": "0",
+        "cumulative_fee_paid_quote": "0",
+        "order_fills": {
+            "SNAPSHOT-B1": {
+                "trade_id": "",
+                "fill_timestamp": 1_798_363_946_005,
+                "fill_price": "1",
+                "fill_base_amount": "166.73",
+                "fill_quote_amount": "166.73",
+                "fee": {
+                    "fee_type": "DeductedFromReturns",
+                    "percent": "0",
+                    "percent_token": None,
+                    "flat_fees": [],
+                },
+            }
+        },
+    }
+    custom_info = {
+        "cap_aware_reservation_enabled": True,
+        "financial_reservation": "36.42",
+        "planned_grid_levels": 7,
+        "quote_per_level": "12.1544",
+        "executed_open_order_ids": ["BUY-B"],
+        "retired_open_order_ids": ["BUY-B"],
+        "filled_orders": [filled_snapshot],
+    }
+    executor, _levels = _executor(
+        "85.0808", open_order_cap=2, custom_info=custom_info
+    )
+    executor.get_in_flight_order = Mock(return_value=None)
+    executor._record_regime_fill = Mock()
+
+    base_event = {
+        "timestamp": 1_798_363_946.204,
+        "order_id": "BUY-B",
+        "trading_pair": "SOL-USDT",
+        "trade_type": TradeType.BUY,
+        "price": D("1"),
+        "amount": D("166.73"),
+        "trade_fee": SimpleNamespace(
+            percent=D("0"),
+            percent_token=None,
+            flat_fees=[],
+        ),
+    }
+    executor.process_order_filled_event(
+        None,
+        executor.connectors["bitget"],
+        SimpleNamespace(**base_event, exchange_trade_id=""),
+    )
+    executor.process_order_filled_event(
+        None,
+        executor.connectors["bitget"],
+        SimpleNamespace(**base_event, exchange_trade_id="B1"),
+    )
+    executor.process_order_filled_event(
+        None,
+        executor.connectors["bitget"],
+        SimpleNamespace(**base_event, exchange_trade_id="B2"),
+    )
+
+    assert executor._cancelled_open_fill_base == D("333.46")
+    assert D(
+        executor._filled_orders[0]["executed_amount_base"]
+    ) == D("333.46")
+    assert any(
+        fill.get("trade_id") == "B1"
+        for fill in executor._filled_orders[0]["order_fills"].values()
+    )
+    assert "B2" in executor._filled_orders[0]["order_fills"]
+
+
+def test_b2_with_new_fingerprint_survives_missing_id_then_b1_alias():
+    from multi_coin_grid_pro.tests.unit.test_min_viable_grid_live import _executor
+
+    filled_snapshot = {
+        "client_order_id": "BUY-B",
+        "trading_pair": "SOL-USDT",
+        "trade_type": TradeType.BUY.name,
+        "executed_amount_base": "166.73",
+        "executed_amount_quote": "166.73",
+        "cumulative_fee_paid_base": "0",
+        "cumulative_fee_paid_quote": "0",
+        "order_fills": {
+            "SNAPSHOT-B1": {
+                "trade_id": "",
+                "fill_timestamp": 1_798_363_946_000,
+                "fill_price": "1",
+                "fill_base_amount": "166.73",
+                "fill_quote_amount": "166.73",
+                "fee": {
+                    "fee_type": "DeductedFromReturns",
+                    "percent": "0",
+                    "percent_token": None,
+                    "flat_fees": [],
+                },
+            }
+        },
+    }
+    executor, _levels = _executor(
+        "85.0808",
+        open_order_cap=2,
+        custom_info={
+            "cap_aware_reservation_enabled": True,
+            "financial_reservation": "36.42",
+            "planned_grid_levels": 7,
+            "quote_per_level": "12.1544",
+            "executed_open_order_ids": ["BUY-B"],
+            "retired_open_order_ids": ["BUY-B"],
+            "filled_orders": [filled_snapshot],
+        },
+    )
+    executor.get_in_flight_order = Mock(return_value=None)
+    executor._record_regime_fill = Mock()
+
+    for timestamp, trade_id in (
+        (1_798_363_946.100, ""),
+        (1_798_363_946.200, "B1"),
+    ):
+        executor.process_order_filled_event(
+            None,
+            executor.connectors["bitget"],
+            SimpleNamespace(
+                timestamp=timestamp,
+                order_id="BUY-B",
+                trading_pair="SOL-USDT",
+                trade_type=TradeType.BUY,
+                price=D("1"),
+                amount=D("166.73"),
+                trade_fee=SimpleNamespace(
+                    percent=D("0"),
+                    percent_token=None,
+                    flat_fees=[],
+                ),
+                exchange_trade_id=trade_id,
+            ),
+        )
+
+    restored, _restored_levels = _executor(
+        "85.0808",
+        open_order_cap=2,
+        custom_info={
+            "cap_aware_reservation_enabled": True,
+            "financial_reservation": "36.42",
+            "planned_grid_levels": 7,
+            "quote_per_level": "12.1544",
+            "executed_open_order_ids": ["BUY-B"],
+            "retired_open_order_ids": ["BUY-B"],
+            "filled_orders": executor._filled_orders,
+        },
+    )
+    restored.get_in_flight_order = Mock(return_value=None)
+    restored._record_regime_fill = Mock()
+    restored.process_order_filled_event(
+        None,
+        restored.connectors["bitget"],
+        SimpleNamespace(
+            timestamp=1_798_363_946.300,
+            order_id="BUY-B",
+            trading_pair="SOL-USDT",
+            trade_type=TradeType.BUY,
+            price=D("1"),
+            amount=D("166.73"),
+            trade_fee=SimpleNamespace(
+                percent=D("0"),
+                percent_token=None,
+                flat_fees=[],
+            ),
+            exchange_trade_id="B2",
+        ),
+    )
+
+    assert restored._cancelled_open_fill_base == D("333.46")
+    assert D(
+        restored._filled_orders[0]["executed_amount_base"]
+    ) == D("333.46")
+    trade_ids = {
+        fill.get("trade_id")
+        for fill in restored._filled_orders[0]["order_fills"].values()
+    }
+    assert {"B1", "B2"}.issubset(trade_ids)
+
+
 def test_missing_id_then_b1_then_distinct_b2_same_shape_uses_cumulative_evidence():
     from multi_coin_grid_pro.tests.unit.test_min_viable_grid_live import _executor
 
@@ -1821,6 +2050,65 @@ def test_two_zero_execution_cancel_events_keep_cap_reserved_until_shutdown():
     executor.position_size_base = D("0")
     assert executor._check_timeout_triggers() is True
     assert executor.status.name == "SHUTTING_DOWN"
+
+
+def test_foreign_fill_on_same_connector_does_not_refresh_no_fill_timeout():
+    from multi_coin_grid_pro.tests.unit.test_min_viable_grid_live import _executor
+
+    executor_a, _levels_a = _executor("127.5", open_order_cap=2)
+    executor_b, _levels_b = _executor("127.5", open_order_cap=2)
+    executor_b.config.trading_pair = "DOT-USDT"
+    executor_a._retired_open_order_ids = {"BUY-A1", "BUY-A2"}
+    executor_a._order_belongs_to_this_executor = (
+        GridExecutor._order_belongs_to_this_executor.__get__(executor_a)
+    )
+    executor_b._order_belongs_to_this_executor = (
+        GridExecutor._order_belongs_to_this_executor.__get__(executor_b)
+    )
+    executor_b.grid_levels[0].active_open_order = TrackedOrder(
+        order_id="BUY-B1"
+    )
+    executor_b.update_grid_levels()
+    executor_b.get_in_flight_order = Mock(return_value=None)
+    executor_a.get_in_flight_order = Mock(return_value=None)
+    executor_a._record_regime_fill = Mock()
+    executor_b._record_regime_fill = Mock()
+    event = SimpleNamespace(
+        timestamp=1_234_567_900.0,
+        order_id="BUY-B1",
+        trading_pair="DOT-USDT",
+        trade_type=TradeType.BUY,
+        price=D("2"),
+        amount=D("1"),
+        trade_fee=SimpleNamespace(
+            percent=D("0"),
+            percent_token=None,
+            flat_fees=[],
+        ),
+        exchange_trade_id="B-FILL-1",
+    )
+
+    executor_a.process_order_filled_event(
+        None, executor_a.connectors["bitget"], event
+    )
+    executor_b.process_order_filled_event(
+        None, executor_b.connectors["bitget"], event
+    )
+
+    assert executor_a._last_fill_timestamp is None
+    assert executor_b._last_fill_timestamp is not None
+    executor_a._start_timestamp = (
+        executor_a._strategy.current_timestamp - 3601
+    )
+    executor_a._status = RunnableStatus.RUNNING
+    executor_a.config.custom_info = {"no_fill_timeout_sec": 3600}
+    executor_a.cancel_open_orders = Mock()
+    executor_a.update_position_metrics = Mock()
+    executor_a.position_size_base = D("0")
+
+    assert executor_a._check_timeout_triggers() is True
+    assert executor_a.status == RunnableStatus.SHUTTING_DOWN
+    executor_a.cancel_open_orders.assert_called_once()
 
 
 def test_late_fill_cumulative_reconciliation_is_deduplicated_and_repriced():

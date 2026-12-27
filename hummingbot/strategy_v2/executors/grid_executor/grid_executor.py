@@ -5412,15 +5412,22 @@ class GridExecutor(ExecutorBase):
         is not available.
         """
         self._ensure_buy_cap_state()
-        self.update_tracked_orders_with_order_id(event.order_id)
+        amount = self._safe_float(event.amount)
+        owns_order = (
+            str(event.trading_pair) == str(self.config.trading_pair)
+            and self._order_belongs_to_this_executor(event.order_id)
+        )
+        valid_fill = (
+            owns_order
+            and amount is not None
+            and amount > 0
+        )
+        if owns_order:
+            self.update_tracked_orders_with_order_id(event.order_id)
+        if valid_fill:
+            self._last_fill_timestamp = self._strategy.current_timestamp
 
-        # STORY A1: Update last_fill_timestamp (any fill = activity)
-        self._last_fill_timestamp = self._strategy.current_timestamp
-
-        if (event.trade_type == self.config.side
-                and self._order_belongs_to_this_executor(event.order_id)
-                and self._safe_float(event.amount) is not None
-                and self._safe_float(event.amount) > 0):
+        if event.trade_type == self.config.side and valid_fill:
             self._record_late_retired_open_fill(event)
             was_new = event.order_id not in self._executed_open_order_ids
             self._executed_open_order_ids.add(event.order_id)
@@ -5437,7 +5444,8 @@ class GridExecutor(ExecutorBase):
                 self._buy_cap_reached_emitted = True
                 self._emit_decision_telemetry("BUY_CAP_REACHED", reason_code="DISTINCT_EXECUTED_ORDER_CAP")
 
-        self._record_regime_fill(event)
+        if valid_fill:
+            self._record_regime_fill(event)
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
         """
@@ -6066,6 +6074,10 @@ class GridExecutor(ExecutorBase):
         ):
             return False
 
+        if self._recovered_snapshot_covers_event(event):
+            self._remember_event_identity(event)
+            return False
+
         exchange_trade_id = str(getattr(event, "exchange_trade_id", "") or "")
         retired = self._retired_open_orders.get(order_id)
         cumulative_reconciled = (
@@ -6191,6 +6203,66 @@ class GridExecutor(ExecutorBase):
         )
         return True
 
+    def _recovered_snapshot_covers_event(
+        self,
+        event: OrderFilledEvent,
+    ) -> bool:
+        """Use persisted cumulative evidence to reconcile a missing InFlightOrder."""
+        if self._retired_open_orders.get(str(event.order_id)) is not None:
+            return False
+        recovered = next(
+            (
+                payload
+                for payload in reversed(self._filled_orders)
+                if (
+                    isinstance(payload, dict)
+                    and str(payload.get("client_order_id") or "")
+                    == str(event.order_id)
+                )
+            ),
+            None,
+        )
+        if recovered is None:
+            return False
+        try:
+            cumulative_base = Decimal(str(
+                recovered.get("executed_amount_base", 0) or 0
+            ))
+            event_base = Decimal(str(event.amount))
+        except (InvalidOperation, TypeError, ValueError):
+            return False
+        if cumulative_base != event_base:
+            return False
+
+        fills = recovered.get("order_fills") or {}
+        known_trade_ids = {
+            str(fill.get("trade_id") or fill.get("exchange_trade_id") or "")
+            for fill in fills.values()
+            if isinstance(fill, dict)
+        }
+        known_trade_ids.discard("")
+        event_trade_id = str(
+            getattr(event, "exchange_trade_id", "") or ""
+        )
+        fingerprint = self._fill_fingerprint(
+            str(event.order_id),
+            event.timestamp,
+            event.price,
+            event.amount,
+        )
+        seen_trade_ids = self._late_open_fill_ids_by_fingerprint.get(
+            fingerprint, set()
+        )
+        if (
+            event_trade_id
+            and event_trade_id not in seen_trade_ids
+            and (seen_trade_ids - {""})
+        ):
+            return False
+        if event_trade_id in known_trade_ids:
+            return True
+        return len(fills) <= 1 and not known_trade_ids
+
     def _remember_event_identity(self, event: OrderFilledEvent) -> None:
         """Record event identity aliases without adding a fill amount."""
         trade_id = str(getattr(event, "exchange_trade_id", "") or "")
@@ -6208,6 +6280,33 @@ class GridExecutor(ExecutorBase):
             self._late_open_fill_keys.add(
                 f"{event.order_id}:trade:{trade_id}"
             )
+            recovered = next(
+                (
+                    payload
+                    for payload in reversed(self._filled_orders)
+                    if (
+                        isinstance(payload, dict)
+                        and str(payload.get("client_order_id") or "")
+                        == str(event.order_id)
+                        and Decimal(str(
+                            payload.get("executed_amount_base", 0) or 0
+                        )) == Decimal(str(event.amount))
+                    )
+                ),
+                None,
+            )
+            fills = (
+                recovered.get("order_fills") or {}
+                if recovered is not None
+                else {}
+            )
+            if len(fills) == 1:
+                sole_fill = next(iter(fills.values()))
+                if isinstance(sole_fill, dict) and not (
+                    sole_fill.get("trade_id")
+                    or sole_fill.get("exchange_trade_id")
+                ):
+                    sole_fill["trade_id"] = trade_id
         seen.add(trade_id)
 
     @staticmethod
@@ -6243,8 +6342,6 @@ class GridExecutor(ExecutorBase):
                 or fill.get("exchange_trade_id")
                 or ""
             )
-            if not trade_id and not raw_key.startswith(f"{order_id}:fill:"):
-                trade_id = raw_key
             if trade_id:
                 self._late_open_fill_keys.add(
                     f"{order_id}:trade:{trade_id}"
@@ -6290,14 +6387,15 @@ class GridExecutor(ExecutorBase):
             fingerprint, set()
         )
         if trade_id:
-            if "" in seen_trade_ids:
+            explicit_trade_ids = seen_trade_ids - {""}
+            if "" in seen_trade_ids and not explicit_trade_ids:
                 self._late_open_fill_keys.add(trade_key)
                 seen_trade_ids.add(trade_id)
                 return None, fingerprint
             seen_trade_ids.add(trade_id)
             self._late_open_fill_keys.add(trade_key)
             self._late_open_fill_keys.add(fingerprint)
-            return trade_key, fingerprint
+            return trade_id, fingerprint
         if seen_trade_ids or fingerprint in self._late_open_fill_keys:
             return None, fingerprint
         seen_trade_ids.add("")
