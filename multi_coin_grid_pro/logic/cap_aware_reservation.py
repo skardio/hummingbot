@@ -1,7 +1,7 @@
 """Shared quantized grid sizing for CAP-aware financial reservations."""
 import math
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from typing import Optional, Tuple
 
 MIN_GRID_LEVELS = 3
@@ -42,6 +42,21 @@ def _floor_increment(amount: Decimal, increment: Decimal) -> Decimal:
     return Decimal(
         str(math.floor(float(amount) / float(increment)))
     ) * increment
+
+
+def spot_minimum_quote(rules, upper_price: Decimal) -> Decimal:
+    """Kraken and OKX publish a base minimum. Cover it even at the highest BUY price."""
+    price = _positive_decimal(upper_price, "upper_price")
+    base = _positive_decimal(rules.min_order_size, "min_order_size")
+    step = _positive_decimal(rules.min_base_amount_increment, "min_base_amount_increment")
+    units = (base / step).to_integral_value(rounding=ROUND_CEILING)
+    minimum = units * step * price
+    for name in ("min_notional_size", "min_order_value"):
+        value = Decimal(str(getattr(rules, name)))
+        if not value.is_finite() or value < 0:
+            raise ValueError(f"invalid {name}")
+        minimum = max(minimum, value)
+    return minimum
 
 
 def minimum_quantized_level_quote(

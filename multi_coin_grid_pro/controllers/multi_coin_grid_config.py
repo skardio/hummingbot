@@ -5,9 +5,9 @@ This config defines all parameters for the multi-coin grid trading strategy.
 """
 
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from hummingbot.client.config.config_data_types import ClientFieldData
 from hummingbot.core.data_type.common import OrderType
@@ -97,6 +97,25 @@ class MultiCoinGridConfig(ControllerConfigBase):
             prompt_on_new=False,
         )
     )
+
+    spot_cap2_market: Optional[Literal["kraken:USD", "kraken:EUR", "okx:USDC"]] = Field(
+        default=None,
+        description="Opt in to two executed BUY orders and matching reservations for one spot market.",
+        json_schema_extra={"is_updatable": False},
+    )
+
+    @model_validator(mode="after")
+    def validate_spot_cap2_market(self):
+        if self.spot_cap2_market is not None:
+            market = f"{self.connector_name.removesuffix('_paper_trade')}:{self.quote_asset}"
+            if (
+                market not in ("kraken:USD", "kraken:EUR", "okx:USDC")
+                or market != self.spot_cap2_market
+                or (self.balance_currency or self.quote_asset) != self.quote_asset
+                or "max_executed_buy_orders_per_executor" in type(self).model_fields
+            ):
+                raise ValueError("spot_cap2_market requires matching spot connector, quote and balance currency")
+        return self
 
     # Whitelisted Trading Pairs (loaded at startup for order book subscriptions)
     # IMPORTANT: Kraken WebSocket limit is ~25-30 subscriptions

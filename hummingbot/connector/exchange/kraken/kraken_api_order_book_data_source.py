@@ -22,6 +22,9 @@ if TYPE_CHECKING:
 
 
 class KrakenAPIOrderBookDataSource(OrderBookTrackerDataSource):
+    # REST and WebSocket book IDs both come from the newest level's exchange timestamp.
+    book_update_id_is_epoch_seconds = True
+
     # Track pairs that failed WebSocket subscription (class-level to persist across reconnects)
     _ws_failed_pairs: set = set()
     _ws_error_counts: dict = {}  # {pair: count}

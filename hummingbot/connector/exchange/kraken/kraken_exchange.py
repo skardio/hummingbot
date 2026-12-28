@@ -434,12 +434,14 @@ class KrakenExchange(ExchangePyBase):
             try:
                 trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=rule.get("altname"))
                 min_order_size = Decimal(rule.get('ordermin', 0))
+                min_notional_size = Decimal(rule.get("costmin", 0))
                 min_price_increment = Decimal(f"1e-{rule.get('pair_decimals')}")
                 min_base_amount_increment = Decimal(f"1e-{rule.get('lot_decimals')}")
                 retval.append(
                     TradingRule(
                         trading_pair,
                         min_order_size=min_order_size,
+                        min_notional_size=min_notional_size,
                         min_price_increment=min_price_increment,
                         min_base_amount_increment=min_base_amount_increment,
                     )

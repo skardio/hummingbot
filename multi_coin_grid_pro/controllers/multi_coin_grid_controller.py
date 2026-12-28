@@ -75,7 +75,11 @@ from multi_coin_grid_pro.filters import CandleIndicators, SmartEntryConfig, Smar
 # Story 6 Part 2: Momentum Indicators
 from multi_coin_grid_pro.indicators.momentum_indicators import MomentumIndicatorService
 from multi_coin_grid_pro.logic.bitget_depth import book_time_ms, capped_quote, check_book
-from multi_coin_grid_pro.logic.cap_aware_reservation import calculate_grid_plan, minimum_quantized_level_quote
+from multi_coin_grid_pro.logic.cap_aware_reservation import (
+    calculate_grid_plan,
+    minimum_quantized_level_quote,
+    spot_minimum_quote,
+)
 from multi_coin_grid_pro.logic.coin_selector import CoinSelector
 from multi_coin_grid_pro.logic.exit_safety import (
     fee_aware_exit_decision,
@@ -954,7 +958,32 @@ class MultiCoinGridController(ControllerBase):
         """Return the configured balance currency, falling back to quote asset."""
         return getattr(self.config, "balance_currency", None) or self.config.quote_asset
 
+    def _spot_cap2_enabled(self) -> bool:
+        config = getattr(self, "config", None)
+        if not issubclass(type(config), MultiCoinGridConfig) or config.spot_cap2_market is None:
+            return False
+        # Recheck after programmatic updates, including unvalidated model_copy().
+        config.validate_spot_cap2_market()
+        return True
+
+    def _grid_rule_minimum(self, rules, price: Decimal, upper_price: Decimal) -> Decimal:
+        if self._spot_cap2_enabled():
+            if (
+                str(self.config.connector_name).removesuffix("_paper_trade") == "kraken"
+                and not Decimal(str(rules.min_notional_size)).is_finite()
+            ):
+                raise ValueError("Kraken costmin is not finite")
+            if (
+                str(self.config.connector_name).removesuffix("_paper_trade") == "kraken"
+                and Decimal(str(rules.min_notional_size)) <= 0
+            ):
+                raise ValueError("Kraken costmin is unavailable")
+            return spot_minimum_quote(rules, max(price, upper_price))
+        return Decimal(str(rules.min_notional_size))
+
     def _cap_aware_reservation_enabled(self) -> bool:
+        if self._spot_cap2_enabled():
+            return True
         connector = str(getattr(self.config, "connector_name", "")).removesuffix("_paper_trade")
         return bool(
             connector == "bitget"
@@ -979,7 +1008,7 @@ class MultiCoinGridController(ControllerBase):
             quote_per_level = minimum_quantized_level_quote(
                 price=price,
                 min_order_amount_quote=Decimal(str(self.config.min_order_amount_quote)),
-                min_notional_size=Decimal(str(rules.min_notional_size)),
+                min_notional_size=self._grid_rule_minimum(rules, price, price),
                 min_base_amount_increment=Decimal(str(rules.min_base_amount_increment)),
             )
             minimum_grid = quote_per_level * MIN_VIABLE_LEVELS
@@ -1019,6 +1048,34 @@ class MultiCoinGridController(ControllerBase):
             raise ValueError("invalid CAP-aware financial reservation")
         if not minimum_grid.is_finite() or minimum_grid <= 0:
             raise ValueError("invalid CAP-aware minimum grid budget")
+        if self._spot_cap2_enabled():
+            # Never grant a reduced reservation for a foreign or incomplete executor plan.
+            if (
+                getattr(executor_config, "connector_name", None) != self.config.connector_name
+                or not str(getattr(executor_config, "trading_pair", "")).endswith(f"-{self.config.quote_asset}")
+                or getattr(executor_config, "max_executed_open_orders", None) != 2
+                or custom.get("executable_buy_levels") != 2
+                or custom.get("effective_buy_cap") != 2
+            ):
+                raise ValueError("CAP 2 executor scope or buy limit mismatch")
+            levels = custom.get("planned_grid_levels")
+            commitments = custom.get("buy_level_commitments")
+            if (
+                type(levels) is not int or levels < int(MIN_VIABLE_LEVELS)
+                or not isinstance(commitments, dict) or len(commitments) != levels
+            ):
+                raise ValueError("incomplete CAP 2 grid")
+            try:
+                per_level = Decimal(str(custom["quote_per_level"]))
+                if (
+                    not theoretical.is_finite() or not per_level.is_finite() or per_level <= 0
+                    or minimum_grid > theoretical or per_level * levels > theoretical
+                    or per_level * 2 != reservation
+                    or any(Decimal(str(commitments[f"L{i}"])) != per_level for i in range(levels))
+                ):
+                    raise ValueError("inconsistent CAP 2 reservation")
+            except (ArithmeticError, KeyError, TypeError) as exc:
+                raise ValueError("invalid CAP 2 commitments") from exc
         return theoretical, reservation, minimum_grid
 
     def _reservation_for_grid_action(self, grid_action) -> Tuple[Decimal, Decimal, Decimal]:
@@ -8791,6 +8848,11 @@ class MultiCoinGridController(ControllerBase):
             if not isinstance(custom_info, dict):
                 raise ValueError("missing custom_info")
             entry_price = Decimal(str(custom_info["controller_entry_price"]))
+            if self._spot_cap2_enabled() and (
+                custom_info.get("cap_aware_reservation_enabled") is not True
+                or getattr(executor_config, "trading_pair", None) != symbol
+            ):
+                raise ValueError("missing CAP 2 plan or pair mismatch")
             cap_enabled = bool(
                 self._cap_aware_reservation_enabled()
                 and custom_info.get("cap_aware_reservation_enabled") is True
@@ -13345,8 +13407,8 @@ class MultiCoinGridController(ControllerBase):
             state["previous_price"] = str(current_price)
 
     def _executor_open_order_cap(self, timestamp: float):
-        """Controller hook; disabled unless a specific controller opts in."""
-        return None
+        """Bitget keeps its own activation hook. Other markets require explicit opt-in."""
+        return 2 if self._spot_cap2_enabled() else None
 
     def _decision_telemetry_config(self) -> dict:
         """Controller hook; no telemetry database for existing controllers."""
@@ -13745,11 +13807,15 @@ class MultiCoinGridController(ControllerBase):
                     return None
         if cap_aware_enabled:
             try:
+                if self._spot_cap2_enabled() and (
+                    executor_open_order_cap != 2 or not symbol.endswith(f"-{self.config.quote_asset}")
+                ):
+                    raise ValueError("CAP 2 market or order limit mismatch")
                 rules = self.connector.trading_rules[symbol]
                 cap_plan = calculate_grid_plan(
                     total_amount_quote=trade_amount_quote,
                     min_order_amount_quote=min_order,
-                    min_notional_size=rules.min_notional_size,
+                    min_notional_size=self._grid_rule_minimum(rules, current_price, end_price),
                     min_base_amount_increment=rules.min_base_amount_increment,
                     min_price_increment=rules.min_price_increment,
                     start_price=start_price,

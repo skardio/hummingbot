@@ -499,6 +499,15 @@ class PerformanceMetrics:
                 last_order_book_update = update_id / 1000.0
             elif "okx" in connector_name:
                 last_order_book_update = float(update_id)
+            elif connector_name == "kraken":
+                source = getattr(tracker, "data_source", None)
+                if (
+                    getattr(source, "book_update_id_is_epoch_seconds", False) is not True
+                    or not hasattr(tracker, "is_order_book_valid")
+                    or tracker.order_books.get(trading_pair) is not order_book
+                ):
+                    return False
+                last_order_book_update = float(update_id)
             else:
                 return False
 

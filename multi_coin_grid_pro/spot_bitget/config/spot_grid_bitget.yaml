@@ -217,7 +217,7 @@ max_coins_to_monitor: 30            # Was 25 → 30 (match met top_n)
 max_price_age_ms: 35000             # 35 sec (must be > price_update_interval)
 max_orderbook_age_ms: 60000          # 60 sec
 exclude_expensive_coins: false
-min_24h_volume_quote: 1000000       # 🔧 TUNED 2026-04-03: 500k→2M (alleen top liquid names, RAVE-USDT had maar 123k)
+min_24h_volume_quote: 750000       # 🔧 TUNED 2026-04-03: 500k→2M (alleen top liquid names, RAVE-USDT had maar 123k)
 
 # US-007: Dynamic Pair Manager (two-tier discovery: REST scans all, WebSocket for best)
 use_dynamic_pair_manager: true       # Enable two-tier pair discovery
