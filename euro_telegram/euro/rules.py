@@ -28,7 +28,7 @@ def euro_pool_size(draw_date: date) -> int:
     for period in RULE_PERIODS:
         if period.contains(draw_date):
             return period.euro_pool_size
-    raise ValueError(f"Eurojackpot had not started on {draw_date.isoformat()}")
+    raise ValueError(f"Euro had not started on {draw_date.isoformat()}")
 
 
 def is_scheduled_draw_date(draw_date: date) -> bool:
@@ -65,7 +65,7 @@ def validate_draw_numbers(
     main = tuple(main_numbers)
     euros = tuple(euro_numbers)
     if draw_date < FIRST_DRAW or not is_scheduled_draw_date(draw_date):
-        raise ValueError(f"{draw_date.isoformat()} is not a scheduled Eurojackpot draw date")
+        raise ValueError(f"{draw_date.isoformat()} is not a scheduled Euro draw date")
     if len(main) != 5 or tuple(sorted(main)) != main or len(set(main)) != 5:
         raise ValueError(f"Invalid main numbers for {draw_date.isoformat()}: {main}")
     if any(number < 1 or number > 50 for number in main):

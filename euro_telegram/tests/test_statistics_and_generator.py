@@ -76,6 +76,16 @@ def test_hot_and_cold_tables_do_not_overlap() -> None:
         assert len(frame) == min(20, len(hot) + len(cold))
 
 
+def test_hot_and_cold_do_not_overlap_when_all_z_scores_are_equal() -> None:
+    tied = pd.DataFrame({"number": range(1, 51), "z_score": [0.0] * 50})
+    ranked = EuroAnalyzer._hot_cold_partition(tied, top_n=25)
+    hot = set(ranked.loc[ranked["group"] == "hot", "number"])
+    cold = set(ranked.loc[ranked["group"] == "cold", "number"])
+    assert len(hot) == 25
+    assert len(cold) == 25
+    assert hot.isdisjoint(cold)
+
+
 def test_analytical_prize_odds_follow_historical_euro_pools() -> None:
     jackpot_8 = analytical_prize_probabilities(8)[5, 2]
     jackpot_10 = analytical_prize_probabilities(10)[5, 2]

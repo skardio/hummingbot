@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -213,7 +213,14 @@ class DrawDatabase:
                 conn,
             )
 
-    def data_quality_report(self) -> dict[str, Any]:
+    def data_quality_report(
+        self,
+        as_of: date | None = None,
+        publication_grace_days: int = 2,
+    ) -> dict[str, Any]:
+        if publication_grace_days < 0:
+            raise ValueError("publication_grace_days must be zero or greater")
+        cutoff = (as_of or date.today()) - timedelta(days=publication_grace_days)
         df = self.load_dataframe()
         errors: list[str] = []
         duplicates = 0
@@ -232,17 +239,37 @@ class DrawDatabase:
                 except (TypeError, ValueError) as exc:
                     errors.append(f"{row.draw_date}: {exc}")
 
-        existing_dates = {date.fromisoformat(value) for value in df["draw_date"]} if not df.empty else set()
+        existing_dates = (
+            {date.fromisoformat(value) for value in df["draw_date"]}
+            if not df.empty
+            else set()
+        )
+        first = min(existing_dates) if existing_dates else None
         latest = max(existing_dates) if existing_dates else None
-        missing = []
-        if latest:
-            missing = [draw_date for draw_date in expected_draw_dates(end=latest) if draw_date not in existing_dates]
+        expected_completed: list[date] = []
+        missing: list[date] = []
+        if first:
+            expected_completed = expected_draw_dates(first, cutoff)
+            missing = [draw_date for draw_date in expected_completed if draw_date not in existing_dates]
+        expected_latest = max(expected_completed) if expected_completed else None
+        pending = [
+            draw_date
+            for draw_date in expected_draw_dates(first or cutoff, cutoff + timedelta(days=publication_grace_days))
+            if first and draw_date not in existing_dates and draw_date > cutoff
+        ]
         return {
             "rows": len(df),
-            "first_draw": min(existing_dates).isoformat() if existing_dates else None,
+            "empty_database": not existing_dates,
+            "partial_history": bool(first and first > min(expected_draw_dates())),
+            "stale": bool(expected_latest and (latest is None or latest < expected_latest)),
+            "as_of": (as_of or date.today()).isoformat(),
+            "publication_grace_days": publication_grace_days,
+            "first_draw": first.isoformat() if first else None,
             "latest_draw": latest.isoformat() if latest else None,
+            "expected_latest_draw": expected_latest.isoformat() if expected_latest else None,
             "duplicate_draw_dates": duplicates,
             "missing_draw_dates": [value.isoformat() for value in missing],
+            "pending_publication_draw_dates": [value.isoformat() for value in pending],
             "invalid_rows": errors,
         }
 

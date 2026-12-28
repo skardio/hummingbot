@@ -98,7 +98,7 @@ class TelegramCommandBot:
         if command in {"/start", "/help", "help"}:
             self.client.send_message_to(
                 chat_id,
-                "Stuur /generate voor drie reeksen Eurojackpot-combinaties.",
+                "Stuur /generate voor drie reeksen Euro-combinaties.",
             )
 
     @staticmethod

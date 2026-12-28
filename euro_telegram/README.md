@@ -1,8 +1,8 @@
 # Euro Telegram Generator
 
-Een lokaal Python-project voor historische Eurojackpot-data, statistische analyse, combinatiegeneratie, Monte Carlo-onderzoek en Telegram-integratie.
+Een lokaal Python-project voor historische Euro-data, statistische analyse, combinatiegeneratie, Monte Carlo-onderzoek en Telegram-integratie.
 
-**Belangrijk:** Eurojackpot is volledig willekeurig. Historische frequenties, Smart Spread en backtestresultaten voorspellen geen toekomstige trekking en bewijzen geen hogere jackpotkans. Gebruik dit project alleen voor analyse en reproductie, niet als beslissingssysteem voor speelbudget.
+**Belangrijk:** Euro is volledig willekeurig. Historische frequenties, Smart Spread en backtestresultaten voorspellen geen toekomstige trekking en bewijzen geen hogere jackpotkans. Gebruik dit project alleen voor analyse en reproductie, niet als beslissingssysteem voor speelbudget.
 
 ## Architectuur
 

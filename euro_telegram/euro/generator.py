@@ -27,7 +27,7 @@ def smart_spread_candidate_count(count: int) -> int:
 
 
 DISCLAIMER = (
-    "Eurojackpot blijft volledig willekeurig. Historische frequenties en Smart Spread "
+    "Euro blijft volledig willekeurig. Historische frequenties en Smart Spread "
     "voorspellen geen toekomstige uitslagen en verhogen de jackpotkans niet aantoonbaar."
 )
 

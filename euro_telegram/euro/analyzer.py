@@ -134,8 +134,15 @@ class EuroAnalyzer:
     @staticmethod
     def _hot_cold_partition(stats: pd.DataFrame, top_n: int) -> pd.DataFrame:
         limit = min(max(top_n, 0), len(stats) // 2)
-        hot = stats.sort_values(["z_score", "number"], ascending=[False, True]).head(limit)
-        hot = hot.assign(group="hot")
-        cold = stats.sort_values(["z_score", "number"], ascending=[True, True]).head(limit)
+        descending = stats.sort_values(
+            ["z_score", "number"],
+            ascending=[False, True],
+        )
+        hot = descending.head(limit).assign(group="hot")
+        cold_pool = descending.iloc[limit:]
+        cold = cold_pool.sort_values(
+            ["z_score", "number"],
+            ascending=[True, True],
+        ).head(limit)
         cold = cold.assign(group="cold")
         return pd.concat([hot, cold], ignore_index=True)

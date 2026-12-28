@@ -247,7 +247,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = load_config(args.env)
-    setup_logging(config.log_file, verbose=args.verbose)
+    setup_logging(
+        config.log_file,
+        verbose=args.verbose,
+        sensitive_values=(config.telegram_bot_token or "",),
+    )
 
     database = DrawDatabase(config.db_path)
     database.initialize()
@@ -276,7 +280,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "check-data":
             quality = database.data_quality_report()
             print(quality)
-            if quality["invalid_rows"] or quality["missing_draw_dates"]:
+            if (
+                quality["empty_database"]
+                or quality["stale"]
+                or quality["invalid_rows"]
+                or quality["missing_draw_dates"]
+            ):
                 return 1
         elif args.command == "simulate":
             report = run_monte_carlo(

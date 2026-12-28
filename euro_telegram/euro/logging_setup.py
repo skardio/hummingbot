@@ -1,16 +1,36 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 
-def setup_logging(log_file: Path, verbose: bool = False) -> None:
+class RedactingFormatter(logging.Formatter):
+    def __init__(self, fmt: str, datefmt: str, sensitive_values: Iterable[str]) -> None:
+        super().__init__(fmt, datefmt=datefmt)
+        self.sensitive_values = tuple(
+            value for value in sensitive_values if value
+        )
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = super().format(record)
+        for value in self.sensitive_values:
+            message = message.replace(value, "[REDACTED]")
+        return message
+
+
+def setup_logging(
+    log_file: Path,
+    verbose: bool = False,
+    sensitive_values: Iterable[str] = (),
+) -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     level = logging.DEBUG if verbose else logging.INFO
-    formatter = logging.Formatter(
+    formatter = RedactingFormatter(
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
+        sensitive_values=sensitive_values,
     )
 
     file_handler = RotatingFileHandler(

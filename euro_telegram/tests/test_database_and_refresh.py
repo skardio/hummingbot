@@ -111,6 +111,40 @@ def test_scraper_refuses_partial_year_collection(monkeypatch: pytest.MonkeyPatch
         scraper.scrape_years([2025, 2026])
 
 
+def test_quality_report_detects_empty_stale_and_partial_history(tmp_path: Path) -> None:
+    database = DrawDatabase(tmp_path / "euro.sqlite")
+    database.initialize()
+    empty = database.data_quality_report(as_of=date(2026, 12, 30))
+    assert empty["empty_database"] is True
+    assert empty["stale"] is False
+
+    stale_dates = expected_draw_dates(date(2025, 1, 1), date(2026, 12, 18))
+    database.upsert_draws(
+        [
+            Draw(draw_date, (1, 2, 3, 4, 5), (1, 2), draw_date.year, "test")
+            for draw_date in stale_dates
+        ]
+    )
+    stale = database.data_quality_report(as_of=date(2026, 12, 30))
+    assert stale["partial_history"] is True
+    assert stale["stale"] is True
+    assert stale["expected_latest_draw"] == "2026-12-25"
+    assert "2026-12-22" in stale["missing_draw_dates"]
+    assert "2026-12-25" in stale["missing_draw_dates"]
+
+
+def test_quality_report_allows_recent_delayed_publication(tmp_path: Path) -> None:
+    database = DrawDatabase(tmp_path / "euro.sqlite")
+    database.initialize()
+    database.upsert_draws(
+        [Draw(date(2026, 12, 25), (1, 2, 3, 4, 5), (1, 2), 2026, "test")]
+    )
+    report = database.data_quality_report(as_of=date(2026, 12, 30))
+    assert report["stale"] is False
+    assert report["pending_publication_draw_dates"] == ["2026-12-29"]
+    assert report["missing_draw_dates"] == []
+
+
 def test_delayed_publication_is_not_reported_as_success(monkeypatch: pytest.MonkeyPatch) -> None:
     scraper = EuroScraper()
     monkeypatch.setattr("euro.scraper.date", DrawDate)

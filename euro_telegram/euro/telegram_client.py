@@ -42,14 +42,16 @@ class TelegramClient:
         try:
             response = requests.post(url, json=payload, timeout=self.timeout_seconds)
         except requests.RequestException as exc:
-            raise TelegramNetworkError(exc.__class__.__name__) from exc
+            raise TelegramNetworkError(exc.__class__.__name__) from None
         try:
             response.raise_for_status()
         except requests.HTTPError:
-            raise RuntimeError(f"Telegram sendMessage failed: {response.text}") from None
+            raise RuntimeError(
+                f"Telegram sendMessage failed with HTTP {response.status_code}"
+            ) from None
         result = response.json()
         if not result.get("ok"):
-            raise RuntimeError(f"Telegram API returned non-ok response: {result}")
+            raise RuntimeError("Telegram sendMessage API returned a non-ok response")
         LOGGER.info("Telegram message sent to chat_id=%s", chat_id)
 
     def get_updates(self, offset: int | None = None, timeout_seconds: int = 30) -> list[dict[str, Any]]:
@@ -71,15 +73,17 @@ class TelegramClient:
                 timeout=timeout_seconds + self.timeout_seconds,
             )
         except requests.RequestException as exc:
-            raise TelegramNetworkError(exc.__class__.__name__) from exc
+            raise TelegramNetworkError(exc.__class__.__name__) from None
         try:
             response.raise_for_status()
         except requests.HTTPError:
-            raise RuntimeError(f"Telegram getUpdates failed: {response.text}") from None
+            raise RuntimeError(
+                f"Telegram getUpdates failed with HTTP {response.status_code}"
+            ) from None
 
         result = response.json()
         if not result.get("ok"):
-            raise RuntimeError(f"Telegram API returned non-ok response: {result}")
+            raise RuntimeError("Telegram getUpdates API returned a non-ok response")
         return result["result"]
 
     def delete_webhook(self, drop_pending_updates: bool = False) -> None:
@@ -91,15 +95,17 @@ class TelegramClient:
         try:
             response = requests.post(url, json=payload, timeout=self.timeout_seconds)
         except requests.RequestException as exc:
-            raise TelegramNetworkError(exc.__class__.__name__) from exc
+            raise TelegramNetworkError(exc.__class__.__name__) from None
         try:
             response.raise_for_status()
         except requests.HTTPError:
-            raise RuntimeError(f"Telegram deleteWebhook failed: {response.text}") from None
+            raise RuntimeError(
+                f"Telegram deleteWebhook failed with HTTP {response.status_code}"
+            ) from None
 
         result = response.json()
         if not result.get("ok"):
-            raise RuntimeError(f"Telegram API returned non-ok response: {result}")
+            raise RuntimeError("Telegram deleteWebhook API returned a non-ok response")
 
     def check_connection(self) -> dict:
         if not self.bot_token:
@@ -109,13 +115,15 @@ class TelegramClient:
         try:
             response = requests.get(url, timeout=self.timeout_seconds)
         except requests.RequestException as exc:
-            raise RuntimeError(f"Telegram getMe request failed: {exc.__class__.__name__}") from None
+            raise TelegramNetworkError(exc.__class__.__name__) from None
         try:
             response.raise_for_status()
         except requests.HTTPError:
-            raise RuntimeError(f"Telegram getMe failed: {response.text}") from None
+            raise RuntimeError(
+                f"Telegram getMe failed with HTTP {response.status_code}"
+            ) from None
 
         result = response.json()
         if not result.get("ok"):
-            raise RuntimeError(f"Telegram API returned non-ok response: {result}")
+            raise RuntimeError("Telegram getMe API returned a non-ok response")
         return result["result"]

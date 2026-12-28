@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import logging
+import traceback
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
+import requests
 from euro.analyzer import EuroAnalyzer
 from euro.backtest import run_walk_forward_backtest
+from euro.logging_setup import RedactingFormatter
 from euro.models import Combination
 from euro.prizes import analytical_prize_probabilities
+from euro.scheduler import run_weekly
 from euro.simulation import run_monte_carlo
 from euro.telegram_bot import TelegramCommandBot
-from euro.telegram_client import TelegramNetworkError
+from euro.telegram_client import TelegramClient, TelegramNetworkError
 
 
 def _draw_frame() -> pd.DataFrame:
@@ -134,3 +139,64 @@ def test_crash_before_offset_write_leaves_update_replayable(tmp_path: Path) -> N
         bot.run_forever()
 
     assert state_path.read_text(encoding="utf-8") == "80"
+
+
+def test_telegram_token_is_absent_from_exception_and_formatted_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = "fake-bot-token-redaction-test"
+    request_error = requests.ConnectionError(
+        f"POST https://api.telegram.org/bot{token}/sendMessage"
+    )
+    monkeypatch.setattr("euro.telegram_client.requests.post", Mock(side_effect=request_error))
+
+    client = TelegramClient(token, "123")
+    with pytest.raises(TelegramNetworkError) as raised:
+        client.send_message_to("123", "hello")
+
+    rendered_exception = "".join(traceback.format_exception(raised.value))
+    assert token not in rendered_exception
+    assert raised.value.__cause__ is None
+
+    formatter = RedactingFormatter(
+        "%(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        sensitive_values=(token,),
+    )
+    record = logging.LogRecord(
+        "urllib3.connectionpool",
+        logging.DEBUG,
+        __file__,
+        1,
+        "POST /bot%s/sendMessage",
+        (token,),
+        None,
+    )
+    assert token not in formatter.format(record)
+    assert "[REDACTED]" in formatter.format(record)
+
+
+def test_scheduler_continues_after_job_network_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import schedule
+
+    schedule.clear()
+    calls = 0
+
+    def failing_job() -> None:
+        nonlocal calls
+        calls += 1
+        raise TelegramNetworkError("ReadTimeout")
+
+    monkeypatch.setattr("euro.scheduler.schedule.run_pending", lambda: schedule.jobs[0].run())
+    monkeypatch.setattr(
+        "euro.scheduler.time.sleep",
+        Mock(side_effect=KeyboardInterrupt),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        run_weekly("friday", "10:00", failing_job)
+
+    assert calls == 1
+    schedule.clear()
