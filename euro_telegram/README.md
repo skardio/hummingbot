@@ -167,11 +167,12 @@ python -m euro simulate --simulations 1000000 --count 10 --sets-per-strategy 20 
 De tool:
 
 - Genereert meerdere onafhankelijke sets per strategie.
-- Bereken betrouwbaarheidsintervallen op setniveau; herhaalde tickets en simulaties binnen een set worden niet als pseudoreplicatie behandeld.
+- Berekent primaire betrouwbaarheidsintervallen op onafhankelijke gesimuleerde trekkingen, na middeling over de sets; herhaalde tickets en sets worden niet als onafhankelijke replicaties behandeld.
+- Rapporteert setbootstrap-intervallen alleen als beschrijvende gevoeligheidsmaat.
 - Past dezelfde gesimuleerde trekkingen toe op alle strategieën.
 - Bepaalt alle twaalf officiële prijscategorieën.
 - Rapporteert kans op minimaal één prijs, gemiddeld aantal prijzen, variantie, 95%-intervallen, nummerdekking en overlap.
-- Vergelijkt Hot, Cold en Smart Spread paarsgewijs met Pure Random.
+- Vergelijkt Hot, Cold en Smart Spread paarsgewijs met Pure Random en past Bonferroni-correctie toe op de drie vergelijkingen.
 - Verwerkt data in NumPy-chunks met laag piekgeheugen.
 - Rapporteert analytische één-ticketkansen als controle.
 
