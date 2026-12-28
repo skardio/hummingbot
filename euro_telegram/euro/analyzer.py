@@ -1,105 +1,141 @@
 from __future__ import annotations
 
+from datetime import date
+from math import erfc, sqrt
+
 import pandas as pd
 
 from .database import DrawDatabase
+from .rules import euro_pool_size
 
 
 class EuroAnalyzer:
-    def __init__(self, database: DrawDatabase) -> None:
+    def __init__(
+        self,
+        database: DrawDatabase | None = None,
+        draws: pd.DataFrame | None = None,
+    ) -> None:
+        if database is None and draws is None:
+            raise ValueError("database or draws must be provided")
         self.database = database
+        self._draws = draws.copy() if draws is not None else None
+        self._statistics_cache: tuple[pd.DataFrame, pd.DataFrame] | None = None
 
     def dataframe(self) -> pd.DataFrame:
+        if self._draws is not None:
+            return self._draws.copy()
+        assert self.database is not None
         return self.database.load_dataframe()
 
     def number_frequencies(self) -> tuple[pd.Series, pd.Series]:
+        main_stats, euro_stats = self.number_statistics()
+        return main_stats["observed"], euro_stats["observed"]
+
+    def number_statistics(self) -> tuple[pd.DataFrame, pd.DataFrame]:
+        if self._statistics_cache is not None:
+            return self._statistics_cache[0].copy(), self._statistics_cache[1].copy()
+
         df = self.dataframe()
-        main_counts = pd.Series(0, index=range(1, 51), dtype="int64")
-        euro_counts = pd.Series(0, index=range(1, 13), dtype="int64")
+        main_rows = self._statistics_rows(df, range(1, 51), "main", 0.10)
+        euro_rows = self._euro_statistics_rows(df)
+        self._statistics_cache = (
+            self._statistics_frame(main_rows),
+            self._statistics_frame(euro_rows),
+        )
+        return self._statistics_cache[0].copy(), self._statistics_cache[1].copy()
 
+    def _statistics_rows(
+        self,
+        df: pd.DataFrame,
+        numbers: range,
+        kind: str,
+        probability: float,
+    ) -> list[dict[str, int | float | bool]]:
+        columns = [f"{kind}_{index}" for index in range(1, 6 if kind == "main" else 3)]
+        rows: list[dict[str, int | float | bool]] = []
+        available_draws = len(df)
+        expected = available_draws * probability
+        variance = available_draws * probability * (1.0 - probability)
+        for number in numbers:
+            observed = int(sum((df[column] == number).sum() for column in columns))
+            rows.append(self._statistics_row(number, observed, available_draws, expected, variance))
+        return rows
+
+    def _euro_statistics_rows(self, df: pd.DataFrame) -> list[dict[str, int | float | bool]]:
+        rows: list[dict[str, int | float | bool]] = []
         if df.empty:
-            return main_counts, euro_counts
+            return [self._statistics_row(number, 0, 0, 0.0, 0.0) for number in range(1, 13)]
 
-        for col in [f"main_{idx}" for idx in range(1, 6)]:
-            main_counts = main_counts.add(df[col].value_counts(), fill_value=0).astype("int64")
+        pool_sizes = df["draw_date"].map(
+            lambda value: euro_pool_size(date.fromisoformat(value))
+        )
+        probabilities = 2.0 / pool_sizes
+        for number in range(1, 13):
+            available_mask = pool_sizes >= number
+            observed = int(
+                (df.loc[available_mask, "euro_1"] == number).sum()
+                + (df.loc[available_mask, "euro_2"] == number).sum()
+            )
+            available_probabilities = probabilities[available_mask]
+            rows.append(
+                self._statistics_row(
+                    number,
+                    observed,
+                    int(available_mask.sum()),
+                    float(available_probabilities.sum()),
+                    float((available_probabilities * (1.0 - available_probabilities)).sum()),
+                )
+            )
+        return rows
 
-        for col in [f"euro_{idx}" for idx in range(1, 3)]:
-            euro_counts = euro_counts.add(df[col].value_counts(), fill_value=0).astype("int64")
+    @staticmethod
+    def _statistics_row(
+        number: int,
+        observed: int,
+        available_draws: int,
+        expected: float,
+        variance: float,
+    ) -> dict[str, int | float | bool]:
+        relative_deviation = (observed - expected) / expected if expected else 0.0
+        z_score = (observed - expected) / sqrt(variance) if variance else 0.0
+        p_value = erfc(abs(z_score) / sqrt(2.0))
+        return {
+            "number": number,
+            "observed": observed,
+            "expected": expected,
+            "available_draws": available_draws,
+            "relative_deviation": relative_deviation,
+            "z_score": z_score,
+            "p_value": p_value,
+            "significant": False,
+        }
 
-        return main_counts.sort_index(), euro_counts.sort_index()
-
-    def _euro_pool_sizes_by_year(self, df: pd.DataFrame) -> pd.Series:
-        """Infer the per-year euro-number pool size (Eurojackpot expanded it over time:
-        1-8 -> 1-10 -> 1-12). Uses the highest euro number actually drawn each year,
-        then takes a running max across years so a number that was eligible but not
-        yet drawn in its introduction year isn't mistaken for "not yet introduced".
-        """
-        if df.empty:
-            return pd.Series(dtype="int64")
-        year_max = df.groupby("source_year")[["euro_1", "euro_2"]].max().max(axis=1)
-        return year_max.sort_index().cummax().astype("int64")
+    @staticmethod
+    def _statistics_frame(rows: list[dict[str, int | float | bool]]) -> pd.DataFrame:
+        frame = pd.DataFrame(rows)
+        if frame.empty:
+            return frame
+        frame["significant"] = frame["p_value"] * len(frame) < 0.05
+        return frame
 
     def euro_eligible_draws(self) -> pd.Series:
-        """Number of draws in which each euro number (1-12) was part of the active pool."""
-        df = self.dataframe()
-        eligible = pd.Series(0, index=range(1, 13), dtype="int64")
-        if df.empty:
-            return eligible
-        pool_by_year = self._euro_pool_sizes_by_year(df)
-        draws_per_year = df.groupby("source_year").size()
-        for number in eligible.index:
-            eligible_years = pool_by_year[pool_by_year >= number].index
-            eligible[number] = int(draws_per_year.reindex(eligible_years, fill_value=0).sum())
-        return eligible
+        return self.number_statistics()[1].set_index("number")["available_draws"]
 
     def euro_number_rates(self) -> pd.Series:
-        """Euro-number draw frequency relative to draws where that number was possible.
-
-        Raw counts over the full history are misleading: numbers 9-12 only became
-        possible after later pool expansions, so they naturally have fewer hits
-        without being statistically "cold".
-        """
-        _, euro_counts = self.number_frequencies()
-        eligible = self.euro_eligible_draws()
-        rates = pd.Series(0.0, index=euro_counts.index)
-        mask = eligible > 0
-        rates[mask] = euro_counts[mask] / eligible[mask]
-        return rates
+        stats = self.number_statistics()[1].set_index("number")
+        return (stats["observed"] / stats["available_draws"].replace(0, pd.NA)).fillna(0.0)
 
     def hot_cold_table(self, top_n: int = 10) -> tuple[pd.DataFrame, pd.DataFrame]:
-        main_counts, euro_counts = self.number_frequencies()
-        euro_eligible = self.euro_eligible_draws()
-        euro_rates = self.euro_number_rates()
+        main_stats, euro_stats = self.number_statistics()
+        return self._hot_cold_partition(main_stats, top_n), self._hot_cold_partition(
+            euro_stats, top_n
+        )
 
-        main_df = pd.DataFrame({"number": main_counts.index, "count": main_counts.values})
-        euro_df = pd.DataFrame(
-            {
-                "number": euro_counts.index,
-                "count": euro_counts.values,
-                "eligible_draws": euro_eligible.values,
-                "rate": euro_rates.round(4).values,
-            }
-        )
-        main_ranked = pd.concat(
-            [
-                main_df.sort_values(["count", "number"], ascending=[False, True])
-                .head(top_n)
-                .assign(group="hot_main"),
-                main_df.sort_values(["count", "number"], ascending=[True, True])
-                .head(top_n)
-                .assign(group="cold_main"),
-            ],
-            ignore_index=True,
-        )
-        euro_ranked = pd.concat(
-            [
-                euro_df.sort_values(["rate", "number"], ascending=[False, True])
-                .head(top_n)
-                .assign(group="hot_euro"),
-                euro_df.sort_values(["rate", "number"], ascending=[True, True])
-                .head(top_n)
-                .assign(group="cold_euro"),
-            ],
-            ignore_index=True,
-        )
-        return main_ranked, euro_ranked
+    @staticmethod
+    def _hot_cold_partition(stats: pd.DataFrame, top_n: int) -> pd.DataFrame:
+        limit = min(max(top_n, 0), len(stats) // 2)
+        hot = stats.sort_values(["z_score", "number"], ascending=[False, True]).head(limit)
+        hot = hot.assign(group="hot")
+        cold = stats.sort_values(["z_score", "number"], ascending=[True, True]).head(limit)
+        cold = cold.assign(group="cold")
+        return pd.concat([hot, cold], ignore_index=True)

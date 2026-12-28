@@ -1,0 +1,168 @@
+{
+  "simulations": 10000,
+  "combinations_per_set": 10,
+  "sets_per_strategy": 20,
+  "seed": 2026,
+  "chunk_size": 10000,
+  "strategies": {
+    "random": {
+      "probability_at_least_one_prize": 0.2785,
+      "probability_ci95": [
+        0.26971408820667997,
+        0.2872859117933201
+      ],
+      "average_prizes_per_set": 0.3146,
+      "average_prizes_variance": 0.29142684,
+      "average_prizes_ci95": [
+        0.3040191430000023,
+        0.32518085699999766
+      ],
+      "category_probabilities": {
+        "5+2": 0.0,
+        "5+1": 0.0,
+        "5+0": 0.0,
+        "4+2": 0.0,
+        "4+1": 3e-05,
+        "4+0": 6e-05,
+        "3+2": 8e-05,
+        "3+1": 0.00137,
+        "3+0": 0.00337,
+        "2+2": 0.00104,
+        "2+1": 0.02047,
+        "1+2": 0.00504
+      },
+      "mean_main_number_coverage": 32.5,
+      "mean_main_overlap": 0.47777777777777775,
+      "mean_repeated_main_pairs": 2.8,
+      "mean_unique_combinations": 10.0
+    },
+    "hot": {
+      "probability_at_least_one_prize": 0.281,
+      "probability_ci95": [
+        0.2721900452759393,
+        0.28980995472406074
+      ],
+      "average_prizes_per_set": 0.3298,
+      "average_prizes_variance": 0.33023196,
+      "average_prizes_ci95": [
+        0.31853670076071844,
+        0.3410632992392815
+      ],
+      "category_probabilities": {
+        "5+2": 0.0,
+        "5+1": 0.0,
+        "5+0": 0.0,
+        "4+2": 0.0,
+        "4+1": 2e-05,
+        "4+0": 7e-05,
+        "3+2": 8e-05,
+        "3+1": 0.00154,
+        "3+0": 0.00337,
+        "2+2": 0.00109,
+        "2+1": 0.02136,
+        "1+2": 0.00545
+      },
+      "mean_main_number_coverage": 31.45,
+      "mean_main_overlap": 0.5588888888888889,
+      "mean_repeated_main_pairs": 4.0,
+      "mean_unique_combinations": 10.0,
+      "mean_prize_difference_vs_random": 0.0152,
+      "difference_ci95": [
+        -0.0003541648336900412,
+        0.03075416483369004
+      ]
+    },
+    "cold": {
+      "probability_at_least_one_prize": 0.2605,
+      "probability_ci95": [
+        0.2518974139725313,
+        0.2691025860274687
+      ],
+      "average_prizes_per_set": 0.3042,
+      "average_prizes_variance": 0.31066235999999997,
+      "average_prizes_ci95": [
+        0.2932755296596311,
+        0.31512447034036895
+      ],
+      "category_probabilities": {
+        "5+2": 0.0,
+        "5+1": 0.0,
+        "5+0": 0.0,
+        "4+2": 1e-05,
+        "4+1": 2e-05,
+        "4+0": 0.0001,
+        "3+2": 5e-05,
+        "3+1": 0.00131,
+        "3+0": 0.0032,
+        "2+2": 0.00099,
+        "2+1": 0.01951,
+        "1+2": 0.00523
+      },
+      "mean_main_number_coverage": 31.4,
+      "mean_main_overlap": 0.5855555555555555,
+      "mean_repeated_main_pairs": 5.35,
+      "mean_unique_combinations": 10.0,
+      "mean_prize_difference_vs_random": -0.0104,
+      "difference_ci95": [
+        -0.025643859394995742,
+        0.004843859394995742
+      ]
+    },
+    "smart-spread": {
+      "probability_at_least_one_prize": 0.2983,
+      "probability_ci95": [
+        0.28933276737350927,
+        0.30726723262649075
+      ],
+      "average_prizes_per_set": 0.3231,
+      "average_prizes_variance": 0.26910639000000003,
+      "average_prizes_ci95": [
+        0.31293240880137285,
+        0.33326759119862714
+      ],
+      "category_probabilities": {
+        "5+2": 0.0,
+        "5+1": 0.0,
+        "5+0": 0.0,
+        "4+2": 2e-05,
+        "4+1": 0.0,
+        "4+0": 0.00016,
+        "3+2": 0.00014,
+        "3+1": 0.00133,
+        "3+0": 0.0033,
+        "2+2": 0.00113,
+        "2+1": 0.02093,
+        "1+2": 0.0053
+      },
+      "mean_main_number_coverage": 44.05,
+      "mean_main_overlap": 0.1322222222222222,
+      "mean_repeated_main_pairs": 0.0,
+      "mean_unique_combinations": 10.0,
+      "mean_prize_difference_vs_random": 0.0085,
+      "difference_ci95": [
+        -0.006167660360125605,
+        0.023167660360125606
+      ]
+    }
+  },
+  "analytical_control": {
+    "single_ticket_any_prize": 0.03141625290264117,
+    "expected_prizes_for_set": 0.3141625290264117,
+    "jackpot_per_ticket": 7.1511238420185165e-09,
+    "category_probabilities": {
+      "5+2": 7.1511238420185165e-09,
+      "5+1": 1.4302247684037035e-07,
+      "5+0": 3.218005728908332e-07,
+      "4+2": 1.6090028644541663e-06,
+      "4+1": 3.218005728908332e-05,
+      "4+0": 7.240512890043748e-05,
+      "3+2": 7.07961260359833e-05,
+      "3+1": 0.0014159225207196662,
+      "3+0": 0.0031858256716192487,
+      "2+2": 0.0010147444731824274,
+      "2+1": 0.02029488946364855,
+      "1+2": 0.005327408484207745
+    },
+    "note": "At 1,000,000 simulations, zero or very few jackpots is expected; do not infer jackpot superiority."
+  }
+}

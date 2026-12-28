@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .telegram_client import TelegramClient
+from .telegram_client import TelegramClient, TelegramNetworkError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,10 +32,23 @@ class TelegramCommandBot:
         self.drop_pending_on_first_start = drop_pending_on_first_start
 
     def run_forever(self) -> None:
-        self.client.delete_webhook(drop_pending_updates=False)
+        while True:
+            try:
+                self.client.delete_webhook(drop_pending_updates=False)
+                break
+            except TelegramNetworkError as exc:
+                LOGGER.warning("Telegram temporarily unavailable (%s); retrying in 5 seconds", exc)
+                time.sleep(5)
+
         offset = self._load_offset()
         if offset is None and self.drop_pending_on_first_start:
-            offset = self._latest_offset()
+            while True:
+                try:
+                    offset = self._latest_offset()
+                    break
+                except TelegramNetworkError as exc:
+                    LOGGER.warning("Telegram temporarily unavailable (%s); retrying in 5 seconds", exc)
+                    time.sleep(5)
             if offset is not None:
                 self._save_offset(offset)
                 LOGGER.info("Dropped pending Telegram updates; starting from offset %s", offset)
@@ -45,13 +58,17 @@ class TelegramCommandBot:
             try:
                 updates = self.client.get_updates(offset=offset, timeout_seconds=self.poll_timeout_seconds)
                 for update in updates:
-                    offset = int(update["update_id"]) + 1
-                    self._save_offset(offset)
+                    next_offset = int(update["update_id"]) + 1
                     self._handle_update(update)
+                    self._save_offset(next_offset)
+                    offset = next_offset
             except KeyboardInterrupt:
                 raise
+            except TelegramNetworkError as exc:
+                LOGGER.warning("Telegram temporarily unavailable (%s); retrying in 5 seconds", exc)
+                time.sleep(5)
             except Exception:
-                LOGGER.exception("Telegram command polling failed; retrying soon")
+                LOGGER.exception("Unexpected Telegram polling failure; retrying in 5 seconds")
                 time.sleep(5)
 
     def _handle_update(self, update: dict[str, Any]) -> None:
@@ -66,12 +83,14 @@ class TelegramCommandBot:
 
         command = self._command_name(text)
         if command in {"/generate", "/gen", "generate"}:
-            self.client.send_message_to(chat_id, "Ik genereer 10 nieuwe combinaties...")
             try:
                 reply = self.generate_callback(chat_id)
             except Exception:
                 LOGGER.exception("Could not generate Telegram command reply")
-                self.client.send_message_to(chat_id, "Sorry, genereren lukte niet. Check de logs.")
+                self.client.send_message_to(
+                    chat_id,
+                    "Genereren lukt momenteel niet. Controleer de serverlogs en probeer opnieuw.",
+                )
                 return
             self.client.send_message_to(chat_id, reply)
             return
@@ -79,7 +98,7 @@ class TelegramCommandBot:
         if command in {"/start", "/help", "help"}:
             self.client.send_message_to(
                 chat_id,
-                "Stuur /generate voor 10 nieuwe Euro-combinaties.",
+                "Stuur /generate voor drie reeksen Eurojackpot-combinaties.",
             )
 
     @staticmethod
@@ -103,4 +122,6 @@ class TelegramCommandBot:
 
     def _save_offset(self, offset: int) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(str(offset), encoding="utf-8")
+        temporary_path = self.state_path.with_suffix(f"{self.state_path.suffix}.tmp")
+        temporary_path.write_text(str(offset), encoding="utf-8")
+        temporary_path.replace(self.state_path)

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from collections.abc import Iterable
+from pathlib import Path
 
 from .analyzer import EuroAnalyzer
+from .backtest import run_walk_forward_backtest
 from .config import Config, load_config
 from .database import DrawDatabase
 from .generator import CombinationGenerator, format_grouped_combinations_message, generate_hybrid_combinations
 from .logging_setup import setup_logging
 from .scheduler import run_weekly
 from .scraper import EuroScraper
+from .simulation import run_monte_carlo
 from .telegram_bot import TelegramCommandBot
 from .telegram_client import TelegramClient, TelegramConfigError
 
@@ -53,6 +57,9 @@ def refresh_data(config: Config, database: DrawDatabase, years: Iterable[int]) -
     scraper = EuroScraper()
     draws = scraper.scrape_years(year_list)
     stored = database.upsert_draws(draws)
+    quality = database.data_quality_report()
+    if quality["invalid_rows"] or quality["missing_draw_dates"]:
+        raise RuntimeError(f"Refresh produced unusable data quality: {quality}")
     LOGGER.info("Refresh complete: %s draws scraped/stored", stored)
     return stored
 
@@ -73,12 +80,26 @@ def refresh_data_smart(
     return refresh_data(config, database, smart_year_range(config, database, lookback_years))
 
 
-def generate_message(database: DrawDatabase, count: int) -> str:
+def generate_message(
+    database: DrawDatabase,
+    count: int,
+    strategy: str = "all",
+    seed: int | None = None,
+) -> str:
     if database.draw_count() == 0:
         raise RuntimeError("No historical draws found. Run the refresh command first.")
     analyzer = EuroAnalyzer(database)
-    generator = CombinationGenerator(analyzer)
-    groups = generate_hybrid_combinations(generator, count=count)
+    generator = CombinationGenerator(analyzer, seed=seed)
+    if strategy == "all":
+        groups = generate_hybrid_combinations(generator, count=count)
+    else:
+        titles = {
+            "hot": "Historisch warm (experimenteel)",
+            "cold": "Historisch koud (experimenteel)",
+            "random": "Pure Random",
+            "smart-spread": "Smart Spread",
+        }
+        groups = [(titles[strategy], generator.generate(count, strategy=strategy))]  # type: ignore[arg-type]
     return format_grouped_combinations_message(groups)
 
 
@@ -171,6 +192,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     generate = sub.add_parser("generate", help="Generate combinations and print them")
     generate.add_argument("--count", type=int, default=10)
+    generate.add_argument(
+        "--strategy",
+        choices=["all", "hot", "cold", "random", "smart-spread"],
+        default="all",
+    )
+    generate.add_argument("--seed", type=int, default=None)
 
     send = sub.add_parser("send", help="Generate and send combinations via Telegram")
     send.add_argument("--count", type=int, default=10)
@@ -196,6 +223,22 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--text", default="Telegram test vanuit Euro bot.")
 
     sub.add_parser("telegram-check", help="Check Telegram env vars and bot API connection")
+    sub.add_parser("check-data", help="Validate draw dates and historical number ranges")
+
+    simulation = sub.add_parser("simulate", help="Compare all strategies with Monte Carlo")
+    simulation.add_argument("--simulations", type=int, default=10_000)
+    simulation.add_argument("--count", type=int, default=10)
+    simulation.add_argument("--sets-per-strategy", type=int, default=20)
+    simulation.add_argument("--seed", type=int, default=2026)
+    simulation.add_argument("--chunk-size", type=int, default=10_000)
+    simulation.add_argument("--json-out", default=None)
+
+    backtest = sub.add_parser("backtest", help="Run no-look-ahead walk-forward backtest")
+    backtest.add_argument("--count", type=int, default=10)
+    backtest.add_argument("--seeds", type=int, default=5)
+    backtest.add_argument("--seed", type=int, default=2026)
+    backtest.add_argument("--min-training", type=int, default=208)
+    backtest.add_argument("--json-out", default=None)
 
     return parser
 
@@ -222,7 +265,50 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "analyze":
             print_analysis(database, top_n=args.top)
         elif args.command == "generate":
-            print(generate_message(database, count=args.count))
+            print(
+                generate_message(
+                    database,
+                    count=args.count,
+                    strategy=args.strategy,
+                    seed=args.seed,
+                )
+            )
+        elif args.command == "check-data":
+            quality = database.data_quality_report()
+            print(quality)
+            if quality["invalid_rows"] or quality["missing_draw_dates"]:
+                return 1
+        elif args.command == "simulate":
+            report = run_monte_carlo(
+                EuroAnalyzer(database),
+                simulations=args.simulations,
+                combinations_per_set=args.count,
+                sets_per_strategy=args.sets_per_strategy,
+                seed=args.seed,
+                chunk_size=args.chunk_size,
+            )
+            output = json.dumps(report, indent=2)
+            if args.json_out:
+                path = Path(args.json_out)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(output + "\n", encoding="utf-8")
+            else:
+                print(output)
+        elif args.command == "backtest":
+            report = run_walk_forward_backtest(
+                database.load_dataframe(),
+                combinations_per_strategy=args.count,
+                seeds=args.seeds,
+                seed=args.seed,
+                minimum_training_draws=args.min_training,
+            )
+            output = json.dumps(report, indent=2)
+            if args.json_out:
+                path = Path(args.json_out)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(output + "\n", encoding="utf-8")
+            else:
+                print(output)
         elif args.command == "send":
             send_weekly_message(config, database, count=args.count, refresh_first=not args.no_refresh)
         elif args.command == "once":

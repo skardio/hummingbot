@@ -12,6 +12,10 @@ class TelegramConfigError(RuntimeError):
     pass
 
 
+class TelegramNetworkError(RuntimeError):
+    pass
+
+
 class TelegramClient:
     def __init__(self, bot_token: str | None, chat_id: str | None, timeout_seconds: int = 20) -> None:
         self.bot_token = bot_token
@@ -38,7 +42,7 @@ class TelegramClient:
         try:
             response = requests.post(url, json=payload, timeout=self.timeout_seconds)
         except requests.RequestException as exc:
-            raise RuntimeError(f"Telegram sendMessage request failed: {exc.__class__.__name__}") from None
+            raise TelegramNetworkError(exc.__class__.__name__) from exc
         try:
             response.raise_for_status()
         except requests.HTTPError:
@@ -67,7 +71,7 @@ class TelegramClient:
                 timeout=timeout_seconds + self.timeout_seconds,
             )
         except requests.RequestException as exc:
-            raise RuntimeError(f"Telegram getUpdates request failed: {exc.__class__.__name__}") from None
+            raise TelegramNetworkError(exc.__class__.__name__) from exc
         try:
             response.raise_for_status()
         except requests.HTTPError:
@@ -87,7 +91,7 @@ class TelegramClient:
         try:
             response = requests.post(url, json=payload, timeout=self.timeout_seconds)
         except requests.RequestException as exc:
-            raise RuntimeError(f"Telegram deleteWebhook request failed: {exc.__class__.__name__}") from None
+            raise TelegramNetworkError(exc.__class__.__name__) from exc
         try:
             response.raise_for_status()
         except requests.HTTPError:

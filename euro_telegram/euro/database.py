@@ -4,12 +4,28 @@ import logging
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
 from .models import ComboKey, Draw
+from .rules import expected_draw_dates, validate_draw_numbers
 
 LOGGER = logging.getLogger(__name__)
+
+DRAW_COLUMNS = (
+    "draw_date",
+    "main_1",
+    "main_2",
+    "main_3",
+    "main_4",
+    "main_5",
+    "euro_1",
+    "euro_2",
+    "source_year",
+    "source_url",
+    "scraped_at",
+)
 
 
 class DrawDatabase:
@@ -22,32 +38,112 @@ class DrawDatabase:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def initialize(self) -> None:
+    def initialize(self) -> Path | None:
         with self.connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS draws (
-                    draw_date TEXT PRIMARY KEY,
-                    main_1 INTEGER NOT NULL,
-                    main_2 INTEGER NOT NULL,
-                    main_3 INTEGER NOT NULL,
-                    main_4 INTEGER NOT NULL,
-                    main_5 INTEGER NOT NULL,
-                    euro_1 INTEGER NOT NULL,
-                    euro_2 INTEGER NOT NULL,
-                    source_year INTEGER NOT NULL,
-                    source_url TEXT NOT NULL,
-                    scraped_at TEXT NOT NULL,
-                    UNIQUE(main_1, main_2, main_3, main_4, main_5, euro_1, euro_2)
-                )
-                """
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='draws'"
+            ).fetchone()
+            if not table_exists:
+                self._create_draws_table(conn, "draws")
+                self._create_index(conn)
+                return None
+
+            if not self._has_combination_unique_constraint(conn):
+                self._create_index(conn)
+                return None
+
+        backup_path = self._backup_before_migration()
+        self._migrate_remove_combination_unique_constraint()
+        return backup_path
+
+    @staticmethod
+    def _create_draws_table(conn: sqlite3.Connection, table_name: str) -> None:
+        conn.execute(
+            f"""
+            CREATE TABLE {table_name} (
+                draw_date TEXT PRIMARY KEY,
+                main_1 INTEGER NOT NULL,
+                main_2 INTEGER NOT NULL,
+                main_3 INTEGER NOT NULL,
+                main_4 INTEGER NOT NULL,
+                main_5 INTEGER NOT NULL,
+                euro_1 INTEGER NOT NULL,
+                euro_2 INTEGER NOT NULL,
+                source_year INTEGER NOT NULL,
+                source_url TEXT NOT NULL,
+                scraped_at TEXT NOT NULL
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_draws_source_year ON draws(source_year)")
+            """
+        )
+
+    @staticmethod
+    def _create_index(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_draws_source_year ON draws(source_year)")
+
+    @staticmethod
+    def _has_combination_unique_constraint(conn: sqlite3.Connection) -> bool:
+        expected = ("main_1", "main_2", "main_3", "main_4", "main_5", "euro_1", "euro_2")
+        indexes = conn.execute("PRAGMA index_list(draws)").fetchall()
+        for index in indexes:
+            if not index["unique"]:
+                continue
+            columns = tuple(
+                row["name"] for row in conn.execute(f"PRAGMA index_info('{index['name']}')")
+            )
+            if columns == expected:
+                return True
+        return False
+
+    def _backup_before_migration(self) -> Path:
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_dir = self.db_path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path = backup_dir / f"{self.db_path.name}.pre-combination-constraint.{timestamp}.bak"
+        with self.connect() as source, sqlite3.connect(backup_path) as destination:
+            source.backup(destination)
+        with sqlite3.connect(backup_path) as backup:
+            result = backup.execute("PRAGMA quick_check").fetchone()
+        if not result or result[0] != "ok":
+            raise RuntimeError(f"Backup integrity check failed: {backup_path}")
+        LOGGER.info("Database backup created before migration: %s", backup_path)
+        return backup_path
+
+    def _migrate_remove_combination_unique_constraint(self) -> None:
+        column_list = ", ".join(DRAW_COLUMNS)
+        with self.connect() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                before_rows = conn.execute(
+                    f"SELECT {column_list} FROM draws ORDER BY draw_date"
+                ).fetchall()
+                conn.execute("DROP TABLE IF EXISTS draws_new")
+                self._create_draws_table(conn, "draws_new")
+                conn.execute(f"INSERT INTO draws_new ({column_list}) SELECT {column_list} FROM draws")
+                after_rows = conn.execute(
+                    f"SELECT {column_list} FROM draws_new ORDER BY draw_date"
+                ).fetchall()
+                if [tuple(row) for row in after_rows] != [tuple(row) for row in before_rows]:
+                    raise RuntimeError("Database migration content check failed")
+                conn.execute("DROP TABLE draws")
+                conn.execute("ALTER TABLE draws_new RENAME TO draws")
+                self._create_index(conn)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        LOGGER.info("Removed obsolete unique constraint on full number combinations")
 
     def upsert_draws(self, draws: list[Draw]) -> int:
         if not draws:
-            LOGGER.warning("No draws to store")
-            return 0
+            raise ValueError("No draws were returned; refusing to report a successful refresh")
+
+        dates = [draw.draw_date for draw in draws]
+        if len(dates) != len(set(dates)):
+            raise ValueError("Duplicate draw dates in refresh batch")
+        for draw in draws:
+            validate_draw_numbers(draw.draw_date, draw.main_numbers, draw.euro_numbers)
+            if draw.source_year != draw.draw_date.year:
+                raise ValueError(f"source_year does not match draw date: {draw.draw_date}")
 
         scraped_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         rows = [
@@ -116,6 +212,39 @@ class DrawDatabase:
                 """,
                 conn,
             )
+
+    def data_quality_report(self) -> dict[str, Any]:
+        df = self.load_dataframe()
+        errors: list[str] = []
+        duplicates = 0
+        if not df.empty:
+            duplicates = int(df.duplicated("draw_date").sum())
+            for row in df.itertuples(index=False):
+                try:
+                    draw_date = date.fromisoformat(row.draw_date)
+                    validate_draw_numbers(
+                        draw_date,
+                        (row.main_1, row.main_2, row.main_3, row.main_4, row.main_5),
+                        (row.euro_1, row.euro_2),
+                    )
+                    if row.source_year != draw_date.year:
+                        raise ValueError("source_year does not match draw date")
+                except (TypeError, ValueError) as exc:
+                    errors.append(f"{row.draw_date}: {exc}")
+
+        existing_dates = {date.fromisoformat(value) for value in df["draw_date"]} if not df.empty else set()
+        latest = max(existing_dates) if existing_dates else None
+        missing = []
+        if latest:
+            missing = [draw_date for draw_date in expected_draw_dates(end=latest) if draw_date not in existing_dates]
+        return {
+            "rows": len(df),
+            "first_draw": min(existing_dates).isoformat() if existing_dates else None,
+            "latest_draw": latest.isoformat() if latest else None,
+            "duplicate_draw_dates": duplicates,
+            "missing_draw_dates": [value.isoformat() for value in missing],
+            "invalid_rows": errors,
+        }
 
     def existing_combinations(self) -> set[ComboKey]:
         with self.connect() as conn:

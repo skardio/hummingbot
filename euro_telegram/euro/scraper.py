@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Iterable
 
 import requests
 from bs4 import BeautifulSoup
 
 from .models import Draw
+from .rules import expected_draw_dates, validate_draw_numbers
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,20 +50,38 @@ class EuroScraper:
 
     def scrape_years(self, years: Iterable[int]) -> list[Draw]:
         draws: list[Draw] = []
+        failures: list[str] = []
         for year in years:
             try:
                 year_draws = self.scrape_year(year)
-            except ScrapeError:
-                LOGGER.exception("Could not scrape Euro results for %s", year)
+            except (ScrapeError, ValueError) as exc:
+                failures.append(f"{year}: {exc}")
                 continue
             draws.extend(year_draws)
+        if failures:
+            raise ScrapeError("Refresh was incomplete: " + "; ".join(failures))
+
         unique = {draw.draw_date.isoformat(): draw for draw in draws}
+        if len(unique) != len(draws):
+            raise ScrapeError("Duplicate draw dates found across scraped yearly pages")
         return sorted(unique.values(), key=lambda draw: draw.draw_date)
 
     def scrape_year(self, year: int) -> list[Draw]:
         url = BASE_URL.format(year=year)
         html = self._fetch(url)
         draws = self._parse_results_page(html, year=year, source_url=url)
+        scraped_dates = {draw.draw_date for draw in draws}
+        completed_through = min(date(year, 12, 31), date.today() - timedelta(days=1))
+        expected = {
+            draw_date
+            for draw_date in expected_draw_dates(date(year, 1, 1), completed_through)
+        }
+        missing = sorted(expected - scraped_dates)
+        if missing:
+            raise ScrapeError(
+                f"Missing completed draws for {year}: "
+                + ", ".join(draw_date.isoformat() for draw_date in missing)
+            )
         LOGGER.info("Scraped %s Euro draws for %s", len(draws), year)
         return draws
 
@@ -102,20 +121,15 @@ class EuroScraper:
             if len(numbers) < 7:
                 if draw_date >= date.today():
                     LOGGER.info("Skipping upcoming draw %s: no result numbers yet", date_line)
-                else:
-                    LOGGER.warning("Skipping %s: found only %s numbers", date_line, len(numbers))
-                continue
+                    continue
+                raise ScrapeError(f"Incomplete result for completed draw {draw_date.isoformat()}")
 
             main_numbers = tuple(sorted(numbers[:5]))
             euro_numbers = tuple(sorted(numbers[5:7]))
-            if not self._valid_numbers(main_numbers, euro_numbers):
-                LOGGER.warning(
-                    "Skipping %s due to invalid numbers: main=%s euro=%s",
-                    date_line,
-                    main_numbers,
-                    euro_numbers,
-                )
-                continue
+            try:
+                validate_draw_numbers(draw_date, main_numbers, euro_numbers)
+            except ValueError as exc:
+                raise ScrapeError(f"Invalid scraped draw {draw_date.isoformat()}: {exc}") from exc
 
             draws.append(
                 Draw(
@@ -168,12 +182,13 @@ class EuroScraper:
         return datetime.strptime(normalized, "%A %B %d %Y").date()
 
     @staticmethod
-    def _valid_numbers(main_numbers: tuple[int, ...], euro_numbers: tuple[int, ...]) -> bool:
-        return (
-            len(main_numbers) == 5
-            and len(euro_numbers) == 2
-            and len(set(main_numbers)) == 5
-            and len(set(euro_numbers)) == 2
-            and all(1 <= number <= 50 for number in main_numbers)
-            and all(1 <= number <= 12 for number in euro_numbers)
-        )
+    def _valid_numbers(
+        draw_date: date,
+        main_numbers: tuple[int, ...],
+        euro_numbers: tuple[int, ...],
+    ) -> bool:
+        try:
+            validate_draw_numbers(draw_date, main_numbers, euro_numbers)
+        except ValueError:
+            return False
+        return True
