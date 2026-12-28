@@ -283,11 +283,19 @@ def generate_hybrid_combinations(generator: CombinationGenerator, count: int = 1
     exclude_keys |= {combo.combo_key for combo in cold}
 
     pure_random = generator.generate(count=count, strategy="random", exclude_keys=exclude_keys)
+    exclude_keys |= {combo.combo_key for combo in pure_random}
+
+    smart_spread = generator.generate(
+        count=count,
+        strategy="smart-spread",
+        exclude_keys=exclude_keys,
+    )
 
     return [
-        ("Historisch warm (experimenteel)", hot),
-        ("Historisch koud (experimenteel)", cold),
+        ("Hot Numbers", hot),
+        ("Cold Numbers", cold),
         ("Pure Random", pure_random),
+        ("Smart Spread", smart_spread),
     ]
 
 

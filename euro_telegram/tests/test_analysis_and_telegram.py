@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -10,7 +11,9 @@ import pytest
 import requests
 from euro.analyzer import EuroAnalyzer
 from euro.backtest import run_walk_forward_backtest
+from euro.database import DrawDatabase
 from euro.logging_setup import RedactingFormatter
+from euro.main import generate_message, main, run_telegram_command_bot, send_weekly_message
 from euro.models import Combination
 from euro.prizes import analytical_prize_probabilities
 from euro.scheduler import run_weekly
@@ -174,6 +177,169 @@ def test_telegram_token_is_absent_from_exception_and_formatted_log(
     )
     assert token not in formatter.format(record)
     assert "[REDACTED]" in formatter.format(record)
+
+
+@pytest.mark.parametrize("command", ["/generate", "/gen", "generate"])
+def test_telegram_generate_commands_receive_four_strategy_groups(
+    command: str,
+) -> None:
+    client = Mock()
+    database = DrawDatabase(Path(__file__).parents[1] / "data/euro.sqlite")
+    bot = TelegramCommandBot(
+        client,
+        "123",
+        Path("unused"),
+        lambda _chat: generate_message(database, count=2, strategy="all", seed=12),
+    )
+
+    bot._handle_update(
+        {"update_id": 1, "message": {"chat": {"id": 123}, "text": command}}
+    )
+
+    reply = client.send_message_to.call_args.args[1]
+    assert reply.count("Hot Numbers:") == 1
+    assert reply.count("Cold Numbers:") == 1
+    assert reply.count("Pure Random:") == 1
+    assert reply.count("Smart Spread:") == 1
+
+
+@pytest.mark.parametrize("command", ["/start", "/help", "help"])
+def test_telegram_help_mentions_four_strategies_and_configured_count(command: str) -> None:
+    client = Mock()
+    bot = TelegramCommandBot(
+        client,
+        "123",
+        Path("unused"),
+        lambda _chat: "reply",
+        combinations_per_strategy=7,
+    )
+
+    bot._handle_update(
+        {"update_id": 1, "message": {"chat": {"id": 123}, "text": command}}
+    )
+
+    help_text = client.send_message_to.call_args.args[1]
+    assert "vier strategieën" in help_text
+    assert "Hot Numbers" in help_text
+    assert "Cold Numbers" in help_text
+    assert "Pure Random" in help_text
+    assert "Smart Spread" in help_text
+    assert "7 combinaties per strategie" in help_text
+
+
+def test_standard_routes_use_all_four_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    database = DrawDatabase(Path(__file__).parents[1] / "data/euro.sqlite")
+    generated = generate_message(database, count=2, strategy="all", seed=4)
+    assert generated.count("Hot Numbers:") == 1
+    assert generated.count("Cold Numbers:") == 1
+    assert generated.count("Pure Random:") == 1
+    assert generated.count("Smart Spread:") == 1
+
+    class Client:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def send_message(self, text: str) -> None:
+            assert text == generated
+
+    monkeypatch.setattr("euro.main.generate_message", lambda *_args, **_kwargs: generated)
+    monkeypatch.setattr("euro.main.refresh_data_smart", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr("euro.main.TelegramClient", Client)
+    config = Mock()
+    send_weekly_message(config, database, count=2, refresh_first=False)
+    send_weekly_message(config, database, count=2, refresh_first=True)
+
+    bot = Mock()
+    monkeypatch.setattr("euro.main.TelegramClient", Mock(return_value=bot))
+    monkeypatch.setattr("euro.main.TelegramCommandBot", Mock(return_value=bot))
+    bot.run_forever.return_value = None
+    config.telegram_chat_id = "123"
+    config.bot_state_path = Path("unused")
+    run_telegram_command_bot(config, database, 2, False, 1, False)
+    constructor = __import__("euro.main", fromlist=["TelegramCommandBot"]).TelegramCommandBot
+    assert constructor.call_args.kwargs["combinations_per_strategy"] == 2
+
+
+def test_explicit_strategy_only_generates_requested_group() -> None:
+    database = DrawDatabase(Path(__file__).parents[1] / "data/euro.sqlite")
+    generated = generate_message(database, count=1, strategy="random", seed=1)
+    assert "Pure Random:" in generated
+    assert "Hot Numbers:" not in generated
+    assert "Cold Numbers:" not in generated
+    assert "Smart Spread:" not in generated
+
+
+def test_standard_message_fits_telegram_limit() -> None:
+    database = DrawDatabase(Path(__file__).parents[1] / "data/euro.sqlite")
+    message = generate_message(database, count=10, strategy="all", seed=42)
+    assert len(message) <= 4096
+
+
+def test_telegram_client_rejects_oversized_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock()
+    monkeypatch.setattr("euro.telegram_client.requests.post", post)
+    client = TelegramClient("token", "123")
+
+    with pytest.raises(RuntimeError, match="exceeds 4096"):
+        client.send_message_to("123", "x" * 4097)
+
+    post.assert_not_called()
+
+
+def test_cli_standard_routes_keep_four_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    message = "Hot Numbers:\nCold Numbers:\nPure Random:\nSmart Spread:\n"
+    config = SimpleNamespace(
+        log_file=Path("test.log"),
+        telegram_bot_token="token",
+        telegram_chat_id="123",
+        bot_state_path=Path("offset"),
+        run_day="friday",
+        run_time="10:00",
+        db_path=Path("test.sqlite"),
+    )
+
+    class Database:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def initialize(self) -> None:
+            return None
+
+    generated_calls: list[int] = []
+
+    def fake_generate(_database, count: int, strategy: str = "all") -> str:
+        assert strategy == "all"
+        generated_calls.append(count)
+        return message
+
+    client = Mock()
+    bot = Mock()
+    scheduled_jobs = []
+    monkeypatch.setattr("euro.main.load_config", lambda _path: config)
+    monkeypatch.setattr("euro.main.setup_logging", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("euro.main.DrawDatabase", Database)
+    monkeypatch.setattr("euro.main.generate_message", fake_generate)
+    monkeypatch.setattr("euro.main.refresh_data_smart", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr("euro.main.TelegramClient", Mock(return_value=client))
+    monkeypatch.setattr("euro.main.run_weekly", lambda _day, _time, job: scheduled_jobs.append(job))
+    monkeypatch.setattr(
+        "euro.main.TelegramCommandBot",
+        Mock(return_value=bot),
+    )
+
+    assert main(["send", "--count", "3", "--no-refresh"]) == 0
+    assert main(["once", "--count", "3"]) == 0
+    assert main(["schedule", "--count", "3"]) == 0
+    assert len(scheduled_jobs) == 1
+    scheduled_jobs[0]()
+    assert main(["bot", "--count", "3", "--no-refresh"]) == 0
+    assert generated_calls == [3, 3, 3]
+
+    bot_class = __import__("euro.main", fromlist=["TelegramCommandBot"]).TelegramCommandBot
+    bot_callback = bot_class.call_args.kwargs["generate_callback"]
+    assert bot_callback("123") == message
+    assert generated_calls == [3, 3, 3, 3]
+    assert bot_class.call_args.kwargs["combinations_per_strategy"] == 3
 
 
 def test_scheduler_continues_after_job_network_failure(

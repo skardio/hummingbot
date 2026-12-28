@@ -51,7 +51,7 @@ Hot en Cold gebruiken de gecorrigeerde z-score en tonen geen overlappende nummer
 
 ## Vier strategieën
 
-`--count 10` betekent standaard drie lijsten met ieder 10 combinaties. Smart Spread is optioneel en wordt niet automatisch aan Telegram toegevoegd.
+`--count 10` betekent standaard vier lijsten met ieder 10 combinaties, dus 40 unieke combinaties totaal. Smart Spread hoort nu bij de standaardgeneratie en wordt ook naar Telegram verzonden.
 
 | Strategie | Werking |
 |---|---|
@@ -141,13 +141,16 @@ python -m euro analyze
 python -m euro analyze --top 6
 ```
 
-Standaard drie lijsten:
+Standaard vier lijsten, met `--count` als aantal combinaties per strategie:
 
 ```bash
 python -m euro generate --count 10
+python -m euro generate --count 10 --strategy all
 ```
 
-Eén specifieke strategie:
+Dit levert 10 Hot Numbers-, 10 Cold Numbers-, 10 Pure Random- en 10 Smart Spread-combinaties op: 40 totaal.
+
+Eén specifieke strategie, met uitsluitend de gekozen groep:
 
 ```bash
 python -m euro generate --count 10 --strategy random --seed 42
@@ -203,7 +206,9 @@ python -m euro bot --count 10
 python -m euro schedule --count 10
 ```
 
-`/generate`, `/gen` en `generate` geven standaard drie reeksen van het gevraagde aantal combinaties. Tijdelijke `ReadTimeout`- en `ConnectionError`-gevallen worden met retry en zonder traceback behandeld. De update-offset wordt pas opgeslagen nadat het antwoord met succes is verwerkt of verzonden. Dit geeft at-least-once gedrag; bij een timeout direct nadat Telegram het bericht wel ontving kan een antwoord theoretisch nog dubbel worden geleverd.
+`send`, `once`, `schedule` en `bot` gebruiken dezelfde standaardgeneratie. Met `--count 10` versturen ze alle vier strategieën, 40 combinaties totaal.
+
+`/generate`, `/gen` en `generate` geven standaard vier reeksen van het gevraagde aantal combinaties: Hot Numbers, Cold Numbers, Pure Random en Smart Spread. Tijdelijke `ReadTimeout`- en `ConnectionError`-gevallen worden met retry en zonder traceback behandeld. De update-offset wordt pas opgeslagen nadat het antwoord met succes is verwerkt of verzonden. Dit geeft at-least-once gedrag; bij een timeout direct nadat Telegram het bericht wel ontving kan een antwoord theoretisch nog dubbel worden geleverd.
 
 ## Bekende beperkingen
 

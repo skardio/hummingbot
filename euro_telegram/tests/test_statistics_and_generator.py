@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 import pytest
 from euro.analyzer import EuroAnalyzer
-from euro.generator import CombinationGenerator, spread_metrics
+from euro.generator import CombinationGenerator, generate_hybrid_combinations, spread_metrics
 from euro.models import Combination
 from euro.prizes import analytical_prize_probabilities
 from euro.rules import euro_pool_size, validate_draw_numbers
@@ -109,6 +109,39 @@ def test_random_seed_is_reproducible_and_unique() -> None:
     second = CombinationGenerator(analyzer, seed=77).generate(20, "random")
     assert first == second
     assert len({combo.combo_key for combo in first}) == 20
+
+
+def test_hybrid_generation_has_four_unique_reproducible_groups() -> None:
+    analyzer = EuroAnalyzer(draws=_draws())
+    first = generate_hybrid_combinations(CombinationGenerator(analyzer, seed=31), count=4)
+    second = generate_hybrid_combinations(CombinationGenerator(analyzer, seed=31), count=4)
+
+    assert len(first) == 4
+    assert [len(items) for _, items in first] == [4, 4, 4, 4]
+    assert [title for title, _ in first] == [
+        "Hot Numbers",
+        "Cold Numbers",
+        "Pure Random",
+        "Smart Spread",
+    ]
+    combinations = [combo for _, items in first for combo in items]
+    assert len({combo.combo_key for combo in combinations}) == 16
+    assert first == second
+
+
+def test_hybrid_generation_calls_smart_spread(monkeypatch: pytest.MonkeyPatch) -> None:
+    analyzer = EuroAnalyzer(draws=_draws())
+    generator = CombinationGenerator(analyzer, seed=8)
+    original_generate = generator.generate
+    strategies: list[str] = []
+
+    def recording_generate(*args, **kwargs):
+        strategies.append(kwargs.get("strategy", args[1] if len(args) > 1 else None))
+        return original_generate(*args, **kwargs)
+
+    monkeypatch.setattr(generator, "generate", recording_generate)
+    generate_hybrid_combinations(generator, count=2)
+    assert strategies == ["hot", "cold", "random", "smart-spread"]
 
 
 def test_smart_spread_improves_coverage_and_limits_overlap() -> None:

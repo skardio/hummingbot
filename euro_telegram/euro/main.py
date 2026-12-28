@@ -94,8 +94,8 @@ def generate_message(
         groups = generate_hybrid_combinations(generator, count=count)
     else:
         titles = {
-            "hot": "Historisch warm (experimenteel)",
-            "cold": "Historisch koud (experimenteel)",
+            "hot": "Hot Numbers",
+            "cold": "Cold Numbers",
             "random": "Pure Random",
             "smart-spread": "Smart Spread",
         }
@@ -141,6 +141,7 @@ def run_telegram_command_bot(
         generate_callback=generate_for_chat,
         poll_timeout_seconds=poll_timeout_seconds,
         drop_pending_on_first_start=not process_pending,
+        combinations_per_strategy=count,
     ).run_forever()
 
 

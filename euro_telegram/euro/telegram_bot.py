@@ -23,6 +23,7 @@ class TelegramCommandBot:
         generate_callback: GenerateCallback,
         poll_timeout_seconds: int = 30,
         drop_pending_on_first_start: bool = True,
+        combinations_per_strategy: int = 10,
     ) -> None:
         self.client = client
         self.allowed_chat_id = str(allowed_chat_id)
@@ -30,6 +31,7 @@ class TelegramCommandBot:
         self.generate_callback = generate_callback
         self.poll_timeout_seconds = poll_timeout_seconds
         self.drop_pending_on_first_start = drop_pending_on_first_start
+        self.combinations_per_strategy = combinations_per_strategy
 
     def run_forever(self) -> None:
         while True:
@@ -98,7 +100,11 @@ class TelegramCommandBot:
         if command in {"/start", "/help", "help"}:
             self.client.send_message_to(
                 chat_id,
-                "Stuur /generate voor drie reeksen Euro-combinaties.",
+                (
+                    "Stuur /generate voor vier strategieën: Hot Numbers, Cold Numbers, "
+                    "Pure Random en Smart Spread. Standaard worden "
+                    f"{self.combinations_per_strategy} combinaties per strategie gegenereerd."
+                ),
             )
 
     @staticmethod

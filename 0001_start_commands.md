@@ -22,10 +22,12 @@ cd /home/mo/repos/hummingbot
 
 Voer dit uit vanuit `euro_telegram`:
 
-```bash
 cd /home/mo/repos/hummingbot/euro_telegram
 source .venv/bin/activate
-```
+
+python -m euro check-data
+python -m euro refresh
+
 
 ### Meest gebruikt
 

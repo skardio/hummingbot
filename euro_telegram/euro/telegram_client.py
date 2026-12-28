@@ -6,6 +6,7 @@ from typing import Any
 import requests
 
 LOGGER = logging.getLogger(__name__)
+TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 
 
 class TelegramConfigError(RuntimeError):
@@ -32,6 +33,11 @@ class TelegramClient:
     def send_message_to(self, chat_id: str | int, text: str) -> None:
         if not self.bot_token:
             raise TelegramConfigError("TELEGRAM_BOT_TOKEN must be set in .env")
+        if len(text) > TELEGRAM_MAX_MESSAGE_LENGTH:
+            raise RuntimeError(
+                f"Telegram message exceeds {TELEGRAM_MAX_MESSAGE_LENGTH} characters "
+                f"({len(text)} generated)"
+            )
 
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         payload = {
