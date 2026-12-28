@@ -20,9 +20,70 @@ cd /home/mo/repos/hummingbot
 
 
 
-python -m euro refresh
-python -m euro bot
+Voer dit uit vanuit `euro_telegram`:
+
+```bash
+cd /home/mo/repos/hummingbot/euro_telegram
+source .venv/bin/activate
+```
+
+### Meest gebruikt
+
+```bash
+# Standaard: Hot, Cold en Pure Random
 python -m euro generate --count 10
+
+# Alleen willekeurig
+python -m euro generate --count 10 --strategy random
+
+# Goede nummerdekking
+python -m euro generate --count 10 --strategy smart-spread
+
+# Reproduceerbaar resultaat
+python -m euro generate --count 10 --strategy random --seed 42
+```
+
+Beschikbare strategieën: `all`, `random`, `hot`, `cold`, `smart-spread`.
+
+### Data en analyse
+
+```bash
+# Data controleren
+python -m euro check-data
+
+# Nieuwe trekkingen ophalen
+python -m euro refresh
+
+# Statistische frequentietabel
+python -m euro analyze --top 6
+```
+
+### Telegram
+
+```bash
+# Verbinding controleren
+python -m euro telegram-check
+
+# Eenmalig genereren en versturen
+python -m euro once --count 10
+
+# Telegram-commandobot starten
+python -m euro bot --count 10
+```
+
+Stuur daarna `/generate` in Telegram. De bot stuurt standaard Hot, Cold en Pure Random; Smart Spread blijft bewust optioneel.
+
+### Onderzoek
+
+```bash
+# Snelle simulatie
+python -m euro simulate --simulations 10000 --json-out reports/monte-carlo.json
+
+# Historische backtest
+python -m euro backtest --seeds 5 --json-out reports/backtest.json
+```
+
+Mijn praktische advies: gebruik `random` als standaard en `smart-spread` wanneer je meer spreiding wilt. Geen strategie verhoogt aantoonbaar de jackpotkans.
 
 
 source ~/.venvs/bot/bin/activate

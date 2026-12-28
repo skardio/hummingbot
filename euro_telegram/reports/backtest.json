@@ -2,6 +2,7 @@
   "tested_draws": 811,
   "minimum_training_draws": 208,
   "combinations_per_strategy": 10,
+  "smart_spread_candidates_per_choice": 50,
   "seeds": 5,
   "seed": 2026,
   "first_test_draw": "2016-03-18",
@@ -11,8 +12,8 @@
       "average_prizes_per_set": 0.34278668310727495,
       "variance_across_draws": 0.06557990394103275,
       "ci95": [
-        0.3251616057279773,
-        0.3604117604865726
+        0.32395651503451234,
+        0.36161685118003756
       ],
       "category_probabilities": {
         "5+2": 0.0,
@@ -35,8 +36,8 @@
       "average_prizes_per_set": 0.33415536374845867,
       "variance_across_draws": 0.07995548264385659,
       "ci95": [
-        0.3146941568925914,
-        0.35361657060432594
+        0.31179234761281815,
+        0.3565183798840992
       ],
       "category_probabilities": {
         "5+2": 0.0,
@@ -56,18 +57,18 @@
       "mean_main_overlap": 0.5358542266063844,
       "mean_difference_vs_random": -0.008631319358816277,
       "difference_ci95": [
-        -0.030799772440260272,
-        0.013537133722627718
+        -0.03208374626287243,
+        0.014821107545239874
       ],
-      "p_value": 0.44538656035452906,
+      "p_value": 0.47069478359866584,
       "bonferroni_p_value": 1.0
     },
     "cold": {
       "average_prizes_per_set": 0.3418002466091245,
       "variance_across_draws": 0.07671143235505631,
       "ci95": [
-        0.32273792948671143,
-        0.3608625637315376
+        0.3228434706495209,
+        0.3607570225687281
       ],
       "category_probabilities": {
         "5+2": 0.0,
@@ -87,18 +88,18 @@
       "mean_main_overlap": 0.5348623099054666,
       "mean_difference_vs_random": -0.0009864364981504322,
       "difference_ci95": [
-        -0.02327308829760924,
-        0.02130021530130838
+        -0.02303755574947258,
+        0.021064682753171717
       ],
-      "p_value": 0.9308685023662866,
+      "p_value": 0.9301319748513474,
       "bonferroni_p_value": 1.0
     },
     "smart-spread": {
       "average_prizes_per_set": 0.35388409371146734,
       "variance_across_draws": 0.05533324920444991,
       "ci95": [
-        0.3376943963381233,
-        0.37007379108481137
+        0.3375763666445868,
+        0.3701918207783479
       ],
       "category_probabilities": {
         "5+2": 0.0,
@@ -118,17 +119,18 @@
       "mean_main_overlap": 0.13214960953555283,
       "mean_difference_vs_random": 0.011097410604192354,
       "difference_ci95": [
-        -0.011720287637237165,
-        0.03391510884562188
+        -0.011408551064551294,
+        0.033603372272936
       ],
-      "p_value": 0.3404644409759434,
+      "p_value": 0.33381820751137337,
       "bonferroni_p_value": 1.0
     }
   },
   "method": {
     "look_ahead": false,
     "training_rule": "Only rows before the held-out draw are passed to the analyzer.",
-    "significance": "Paired normal approximation over draws; Bonferroni adjusts 3 comparisons.",
+    "significance": "Paired normal approximation using Newey-West HAC variance over draws; Bonferroni adjusts 3 comparisons.",
+    "hac_lags": 6,
     "financial_returns": "Not calculated; historical prize values and ticket costs are not available."
   }
 }

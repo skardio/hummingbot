@@ -7,6 +7,7 @@ import pytest
 from euro.analyzer import EuroAnalyzer
 from euro.generator import CombinationGenerator, spread_metrics
 from euro.models import Combination
+from euro.prizes import analytical_prize_probabilities
 from euro.rules import euro_pool_size, validate_draw_numbers
 
 
@@ -73,6 +74,14 @@ def test_hot_and_cold_tables_do_not_overlap() -> None:
         cold = set(frame.loc[frame["group"] == "cold", "number"])
         assert hot.isdisjoint(cold)
         assert len(frame) == min(20, len(hot) + len(cold))
+
+
+def test_analytical_prize_odds_follow_historical_euro_pools() -> None:
+    jackpot_8 = analytical_prize_probabilities(8)[5, 2]
+    jackpot_10 = analytical_prize_probabilities(10)[5, 2]
+    jackpot_12 = analytical_prize_probabilities(12)[5, 2]
+    assert jackpot_8 > jackpot_10 > jackpot_12
+    assert jackpot_8 / jackpot_12 == pytest.approx(66 / 28)
 
 
 def test_random_accepts_patterned_and_historically_seen_combinations() -> None:

@@ -58,7 +58,7 @@ def refresh_data(config: Config, database: DrawDatabase, years: Iterable[int]) -
     draws = scraper.scrape_years(year_list)
     stored = database.upsert_draws(draws)
     quality = database.data_quality_report()
-    if quality["invalid_rows"] or quality["missing_draw_dates"]:
+    if quality["invalid_rows"] or quality["duplicate_draw_dates"]:
         raise RuntimeError(f"Refresh produced unusable data quality: {quality}")
     LOGGER.info("Refresh complete: %s draws scraped/stored", stored)
     return stored

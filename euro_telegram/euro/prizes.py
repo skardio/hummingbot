@@ -49,17 +49,30 @@ def prize_category(matches: tuple[int, int]) -> tuple[int, int] | None:
     return matches if matches in PRIZE_CATEGORIES else None
 
 
-def prize_probability(main_matches: int, euro_matches: int) -> float:
+def prize_probability(
+    main_matches: int,
+    euro_matches: int,
+    euro_pool_size: int = 12,
+) -> float:
+    if euro_pool_size not in {8, 10, 12}:
+        raise ValueError("euro_pool_size must be one of 8, 10 or 12")
     if (main_matches, euro_matches) not in PRIZE_CATEGORIES:
         return 0.0
     main_probability = (
         comb(5, main_matches) * comb(45, 5 - main_matches) / comb(50, 5)
     )
     euro_probability = (
-        comb(2, euro_matches) * comb(10, 2 - euro_matches) / comb(12, 2)
+        comb(2, euro_matches)
+        * comb(euro_pool_size - 2, 2 - euro_matches)
+        / comb(euro_pool_size, 2)
     )
     return main_probability * euro_probability
 
 
-def analytical_prize_probabilities() -> dict[tuple[int, int], float]:
-    return {category: prize_probability(*category) for category in PRIZE_CATEGORIES}
+def analytical_prize_probabilities(
+    euro_pool_size: int = 12,
+) -> dict[tuple[int, int], float]:
+    return {
+        category: prize_probability(*category, euro_pool_size=euro_pool_size)
+        for category in PRIZE_CATEGORIES
+    }

@@ -4,32 +4,43 @@
   "sets_per_strategy": 20,
   "seed": 2026,
   "chunk_size": 10000,
+  "smart_spread_candidates_per_choice": 50,
+  "uncertainty_design": "Primary CIs use independent simulated draws after averaging all generated sets. The three strategy-difference CIs and p-values are Bonferroni-corrected. Between-set bootstrap intervals are descriptive and all strategies use the same simulated draws.",
   "strategies": {
     "random": {
-      "probability_at_least_one_prize": 0.2785,
+      "probability_at_least_one_prize": 0.273865,
       "probability_ci95": [
-        0.26971408820667997,
-        0.2872859117933201
+        0.2718262502665889,
+        0.27590374973341114
       ],
-      "average_prizes_per_set": 0.3146,
-      "average_prizes_variance": 0.29142684,
+      "average_prizes_per_set": 0.31277,
+      "average_prizes_variance": 0.01637892710000001,
       "average_prizes_ci95": [
-        0.3040191430000023,
-        0.32518085699999766
+        0.31026158842397505,
+        0.31527841157602493
+      ],
+      "between_set_prize_variance": 1.990536842105267e-05,
+      "between_set_prize_ci95": [
+        0.31096,
+        0.31473512500000006
+      ],
+      "between_set_any_prize_ci95": [
+        0.27187449999999996,
+        0.27600012500000004
       ],
       "category_probabilities": {
         "5+2": 0.0,
-        "5+1": 0.0,
-        "5+0": 0.0,
-        "4+2": 0.0,
-        "4+1": 3e-05,
-        "4+0": 6e-05,
-        "3+2": 8e-05,
-        "3+1": 0.00137,
-        "3+0": 0.00337,
-        "2+2": 0.00104,
-        "2+1": 0.02047,
-        "1+2": 0.00504
+        "5+1": 5e-07,
+        "5+0": 5e-07,
+        "4+2": 1.5e-06,
+        "4+1": 3.25e-05,
+        "4+0": 6.75e-05,
+        "3+2": 8.15e-05,
+        "3+1": 0.001418,
+        "3+0": 0.00314,
+        "2+2": 0.000994,
+        "2+1": 0.0202175,
+        "1+2": 0.0053235
       },
       "mean_main_number_coverage": 32.5,
       "mean_main_overlap": 0.47777777777777775,
@@ -37,111 +48,156 @@
       "mean_unique_combinations": 10.0
     },
     "hot": {
-      "probability_at_least_one_prize": 0.281,
+      "probability_at_least_one_prize": 0.27260500000000004,
       "probability_ci95": [
-        0.2721900452759393,
-        0.28980995472406074
+        0.27016114140166914,
+        0.27504885859833095
       ],
-      "average_prizes_per_set": 0.3298,
-      "average_prizes_variance": 0.33023196,
+      "average_prizes_per_set": 0.315345,
+      "average_prizes_variance": 0.025936780975000004,
       "average_prizes_ci95": [
-        0.31853670076071844,
-        0.3410632992392815
+        0.3121884395650715,
+        0.3185015604349285
+      ],
+      "between_set_prize_variance": 2.5021552631578987e-05,
+      "between_set_prize_ci95": [
+        0.31327487499999995,
+        0.317520125
+      ],
+      "between_set_any_prize_ci95": [
+        0.26947,
+        0.2754849999999999
       ],
       "category_probabilities": {
         "5+2": 0.0,
         "5+1": 0.0,
         "5+0": 0.0,
-        "4+2": 0.0,
-        "4+1": 2e-05,
-        "4+0": 7e-05,
-        "3+2": 8e-05,
-        "3+1": 0.00154,
-        "3+0": 0.00337,
-        "2+2": 0.00109,
-        "2+1": 0.02136,
-        "1+2": 0.00545
+        "4+2": 1.5e-06,
+        "4+1": 3.65e-05,
+        "4+0": 7.6e-05,
+        "3+2": 6.75e-05,
+        "3+1": 0.001378,
+        "3+0": 0.003218,
+        "2+2": 0.0010585,
+        "2+1": 0.020356,
+        "1+2": 0.0053425
       },
-      "mean_main_number_coverage": 31.45,
-      "mean_main_overlap": 0.5588888888888889,
-      "mean_repeated_main_pairs": 4.0,
+      "mean_main_number_coverage": 31.8,
+      "mean_main_overlap": 0.5366666666666667,
+      "mean_repeated_main_pairs": 3.9,
       "mean_unique_combinations": 10.0,
-      "mean_prize_difference_vs_random": 0.0152,
+      "mean_prize_difference_vs_random": 0.002575000000000001,
       "difference_ci95": [
-        -0.0003541648336900412,
-        0.03075416483369004
+        -0.002125810796537941,
+        0.007275810796537943
+      ],
+      "difference_p_value": 0.18973309596871357,
+      "difference_bonferroni_p_value": 0.5691992879061407,
+      "between_set_difference_ci95": [
+        8.499999999999591e-05,
+        0.005175000000000002
       ]
     },
     "cold": {
-      "probability_at_least_one_prize": 0.2605,
+      "probability_at_least_one_prize": 0.26853,
       "probability_ci95": [
-        0.2518974139725313,
-        0.2691025860274687
+        0.2660428349800112,
+        0.2710171650199888
       ],
-      "average_prizes_per_set": 0.3042,
-      "average_prizes_variance": 0.31066235999999997,
+      "average_prizes_per_set": 0.30877,
+      "average_prizes_variance": 0.02609408710000001,
       "average_prizes_ci95": [
-        0.2932755296596311,
-        0.31512447034036895
+        0.305603881793057,
+        0.311936118206943
+      ],
+      "between_set_prize_variance": 2.794957894736838e-05,
+      "between_set_prize_ci95": [
+        0.306594625,
+        0.31116999999999995
+      ],
+      "between_set_any_prize_ci95": [
+        0.265504875,
+        0.27148999999999995
       ],
       "category_probabilities": {
         "5+2": 0.0,
         "5+1": 0.0,
         "5+0": 0.0,
-        "4+2": 1e-05,
-        "4+1": 2e-05,
-        "4+0": 0.0001,
-        "3+2": 5e-05,
-        "3+1": 0.00131,
-        "3+0": 0.0032,
-        "2+2": 0.00099,
-        "2+1": 0.01951,
-        "1+2": 0.00523
+        "4+2": 5e-07,
+        "4+1": 3.45e-05,
+        "4+0": 7.75e-05,
+        "3+2": 7.7e-05,
+        "3+1": 0.001373,
+        "3+0": 0.003122,
+        "2+2": 0.000987,
+        "2+1": 0.019955,
+        "1+2": 0.0052505
       },
-      "mean_main_number_coverage": 31.4,
-      "mean_main_overlap": 0.5855555555555555,
-      "mean_repeated_main_pairs": 5.35,
+      "mean_main_number_coverage": 32.35,
+      "mean_main_overlap": 0.49444444444444435,
+      "mean_repeated_main_pairs": 3.75,
       "mean_unique_combinations": 10.0,
-      "mean_prize_difference_vs_random": -0.0104,
+      "mean_prize_difference_vs_random": -0.003999999999999999,
       "difference_ci95": [
-        -0.025643859394995742,
-        0.004843859394995742
+        -0.008401929339759556,
+        0.0004019293397595578
+      ],
+      "difference_p_value": 0.02960079892520728,
+      "difference_bonferroni_p_value": 0.08880239677562184,
+      "between_set_difference_ci95": [
+        -0.006410249999999999,
+        -0.001519374999999997
       ]
     },
     "smart-spread": {
-      "probability_at_least_one_prize": 0.2983,
+      "probability_at_least_one_prize": 0.29294499999999996,
       "probability_ci95": [
-        0.28933276737350927,
-        0.30726723262649075
+        0.29098608055430647,
+        0.29490391944569344
       ],
-      "average_prizes_per_set": 0.3231,
-      "average_prizes_variance": 0.26910639000000003,
+      "average_prizes_per_set": 0.31441,
+      "average_prizes_variance": 0.012509851899999994,
       "average_prizes_ci95": [
-        0.31293240880137285,
-        0.33326759119862714
+        0.312217789995027,
+        0.3166022100049731
+      ],
+      "between_set_prize_variance": 1.486936842105264e-05,
+      "between_set_prize_ci95": [
+        0.31281499999999995,
+        0.31609025
+      ],
+      "between_set_any_prize_ci95": [
+        0.29078475,
+        0.294980625
       ],
       "category_probabilities": {
         "5+2": 0.0,
         "5+1": 0.0,
-        "5+0": 0.0,
-        "4+2": 2e-05,
-        "4+1": 0.0,
-        "4+0": 0.00016,
-        "3+2": 0.00014,
-        "3+1": 0.00133,
-        "3+0": 0.0033,
-        "2+2": 0.00113,
-        "2+1": 0.02093,
-        "1+2": 0.0053
+        "5+0": 5e-07,
+        "4+2": 1.5e-06,
+        "4+1": 3.45e-05,
+        "4+0": 6.25e-05,
+        "3+2": 6.65e-05,
+        "3+1": 0.001434,
+        "3+0": 0.0031795,
+        "2+2": 0.001007,
+        "2+1": 0.020319,
+        "1+2": 0.005336
       },
-      "mean_main_number_coverage": 44.05,
-      "mean_main_overlap": 0.1322222222222222,
+      "mean_main_number_coverage": 43.95,
+      "mean_main_overlap": 0.13666666666666666,
       "mean_repeated_main_pairs": 0.0,
       "mean_unique_combinations": 10.0,
-      "mean_prize_difference_vs_random": 0.0085,
+      "mean_prize_difference_vs_random": 0.0016399999999999995,
       "difference_ci95": [
-        -0.006167660360125605,
-        0.023167660360125606
+        -0.0022160029941199417,
+        0.005496002994119941
+      ],
+      "difference_p_value": 0.3085897430286202,
+      "difference_bonferroni_p_value": 0.9257692290858606,
+      "between_set_difference_ci95": [
+        -0.0008051250000000059,
+        0.004095749999999979
       ]
     }
   },
@@ -162,6 +218,50 @@
       "2+2": 0.0010147444731824274,
       "2+1": 0.02029488946364855,
       "1+2": 0.005327408484207745
+    },
+    "historical_category_probabilities": {
+      "8": {
+        "5+2": 1.685622048475793e-08,
+        "5+1": 2.0227464581709516e-07,
+        "5+0": 2.52843307271369e-07,
+        "4+2": 3.7926496090705343e-06,
+        "4+1": 4.5511795308846413e-05,
+        "4+0": 5.688974413605802e-05,
+        "3+2": 0.0001668765827991035,
+        "3+1": 0.002002518993589242,
+        "3+0": 0.0025031487419865527,
+        "2+2": 0.00239189768678715,
+        "2+1": 0.028702772241445802,
+        "1+2": 0.012557462855632539
+      },
+      "10": {
+        "5+2": 1.0488314968293825e-08,
+        "5+1": 1.678130394927012e-07,
+        "5+0": 2.9367281911222707e-07,
+        "4+2": 2.3598708678661106e-06,
+        "4+1": 3.775793388585777e-05,
+        "4+0": 6.60763843002511e-05,
+        "3+2": 0.00010383431818610886,
+        "3+1": 0.0016613490909777417,
+        "3+0": 0.002907360909211048,
+        "2+2": 0.0014882918940008936,
+        "2+1": 0.023812670304014297,
+        "1+2": 0.007813532443504693
+      },
+      "12": {
+        "5+2": 7.1511238420185165e-09,
+        "5+1": 1.4302247684037035e-07,
+        "5+0": 3.218005728908332e-07,
+        "4+2": 1.6090028644541663e-06,
+        "4+1": 3.218005728908332e-05,
+        "4+0": 7.240512890043748e-05,
+        "3+2": 7.07961260359833e-05,
+        "3+1": 0.0014159225207196662,
+        "3+0": 0.0031858256716192487,
+        "2+2": 0.0010147444731824274,
+        "2+1": 0.02029488946364855,
+        "1+2": 0.005327408484207745
+      }
     },
     "note": "At 1,000,000 simulations, zero or very few jackpots is expected; do not infer jackpot superiority."
   }

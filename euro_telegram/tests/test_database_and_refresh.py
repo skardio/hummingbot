@@ -8,7 +8,14 @@ import pytest
 from euro.database import DrawDatabase
 from euro.main import refresh_data
 from euro.models import Draw
+from euro.rules import expected_draw_dates
 from euro.scraper import EuroScraper, ScrapeError
+
+
+class DrawDate(date):
+    @classmethod
+    def today(cls) -> date:
+        return cls(2026, 12, 30)
 
 
 def _create_old_database(path: Path) -> None:
@@ -69,6 +76,28 @@ def test_partial_scrape_failure_is_not_success(monkeypatch: pytest.MonkeyPatch, 
     assert database.draw_count() == 0
 
 
+def test_complete_year_refresh_is_allowed_on_new_partial_database(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    database = DrawDatabase(tmp_path / "euro.sqlite")
+    database.initialize()
+    dates = expected_draw_dates(date(2025, 1, 1), date(2025, 12, 31))
+    draws = [
+        Draw(draw_date, (1, 2, 3, 4, 5), (1, 2), 2025, "test")
+        for draw_date in dates
+    ]
+
+    class CompleteYearScraper:
+        def scrape_years(self, years: list[int]) -> list[Draw]:
+            assert years == [2025]
+            return draws
+
+    monkeypatch.setattr("euro.main.EuroScraper", CompleteYearScraper)
+    assert refresh_data(object(), database, [2025]) == len(draws)  # type: ignore[arg-type]
+    assert database.draw_count() == len(draws)
+
+
 def test_scraper_refuses_partial_year_collection(monkeypatch: pytest.MonkeyPatch) -> None:
     scraper = EuroScraper()
 
@@ -80,3 +109,17 @@ def test_scraper_refuses_partial_year_collection(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(scraper, "scrape_year", scrape_year)
     with pytest.raises(ScrapeError, match="incomplete"):
         scraper.scrape_years([2025, 2026])
+
+
+def test_delayed_publication_is_not_reported_as_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    scraper = EuroScraper()
+    monkeypatch.setattr("euro.scraper.date", DrawDate)
+    monkeypatch.setattr(
+        "euro.scraper.expected_draw_dates",
+        lambda start, end: [date(2026, 12, 29)],
+    )
+    monkeypatch.setattr(scraper, "_fetch", lambda _url: "page")
+    monkeypatch.setattr(scraper, "_parse_results_page", lambda *_args, **_kwargs: [])
+
+    with pytest.raises(ScrapeError, match="2026-12-29"):
+        scraper.scrape_year(2026)

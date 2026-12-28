@@ -14,6 +14,16 @@ from .models import Combination, ComboKey
 
 LOGGER = logging.getLogger(__name__)
 Strategy = Literal["hot", "cold", "random", "smart-spread"]
+SMART_SPREAD_CANDIDATE_MULTIPLIER = 5
+SMART_SPREAD_MIN_CANDIDATES = 50
+SMART_SPREAD_MAX_CANDIDATES = 100
+
+
+def smart_spread_candidate_count(count: int) -> int:
+    return min(
+        max(count * SMART_SPREAD_CANDIDATE_MULTIPLIER, SMART_SPREAD_MIN_CANDIDATES),
+        SMART_SPREAD_MAX_CANDIDATES,
+    )
 
 
 DISCLAIMER = (
@@ -132,7 +142,7 @@ class CombinationGenerator:
         uniform_main = [1.0] * 50
         uniform_euro = [1.0] * euro_pool_size
         attempts = 0
-        candidates_per_choice = min(max(count * 5, 50), 100)
+        candidates_per_choice = smart_spread_candidate_count(count)
 
         while len(selected) < count and attempts < max_attempts:
             best: Combination | None = None

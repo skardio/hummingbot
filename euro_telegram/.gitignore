@@ -1,7 +1,13 @@
 .env
 .venv/
 __pycache__/
+.pytest_cache/
 *.pyc
 data/*.sqlite
 data/*.sqlite-*
-logs/*.log
+data/backups*/
+data/telegram_offset.txt
+data/*.tmp
+logs/*
+!logs/.gitkeep
+*.egg-info/

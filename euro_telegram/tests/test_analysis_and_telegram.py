@@ -58,6 +58,13 @@ def test_monte_carlo_is_reproducible_and_has_analytical_control() -> None:
     assert first["analytical_control"]["single_ticket_any_prize"] == pytest.approx(
         sum(analytical_prize_probabilities().values())
     )
+    assert first["smart_spread_candidates_per_choice"] == 50
+    assert "independent simulated draws" in first["uncertainty_design"]
+    assert "between_set_prize_ci95" in first["strategies"]["random"]
+    for pool_size in (8, 10, 12):
+        assert str(pool_size) in first["analytical_control"][
+            "historical_category_probabilities"
+        ]
 
 
 def test_backtest_uses_only_prior_draws(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -85,6 +92,9 @@ def test_backtest_uses_only_prior_draws(monkeypatch: pytest.MonkeyPatch) -> None
     )
     assert result["tested_draws"] == 2
     assert history_lengths == [10] * 4 + [11] * 4
+    assert result["smart_spread_candidates_per_choice"] == 50
+    assert result["method"]["hac_lags"] > 0
+    assert "Newey-West" in result["method"]["significance"]
 
 
 def test_failed_telegram_send_does_not_advance_offset(tmp_path: Path) -> None:
@@ -105,3 +115,22 @@ def test_failed_telegram_send_does_not_advance_offset(tmp_path: Path) -> None:
             bot.run_forever()
 
     assert state_path.read_text(encoding="utf-8") == "41"
+
+
+def test_crash_before_offset_write_leaves_update_replayable(tmp_path: Path) -> None:
+    state_path = tmp_path / "telegram_offset.txt"
+    state_path.write_text("80", encoding="utf-8")
+    update = {
+        "update_id": 80,
+        "message": {"chat": {"id": 123}, "text": " /generate "},
+    }
+    client = Mock()
+    client.delete_webhook.return_value = None
+    client.get_updates.return_value = [update]
+    bot = TelegramCommandBot(client, "123", state_path, lambda _chat: "generated")
+    bot._save_offset = Mock(side_effect=KeyboardInterrupt)  # type: ignore[method-assign]
+
+    with pytest.raises(KeyboardInterrupt):
+        bot.run_forever()
+
+    assert state_path.read_text(encoding="utf-8") == "80"

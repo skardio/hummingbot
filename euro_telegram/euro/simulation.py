@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from math import sqrt
+from math import erfc, sqrt
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
 
 from .analyzer import EuroAnalyzer
-from .generator import CombinationGenerator, Strategy, spread_metrics
+from .generator import CombinationGenerator, Strategy, smart_spread_candidate_count, spread_metrics
 from .models import Combination
 from .prizes import PRIZE_CATEGORIES, analytical_prize_probabilities
 
@@ -58,17 +59,28 @@ def _draw_masks(
     return main, euro
 
 
-def _confidence_interval(
+def _normal_interval(
     mean: float,
     variance: float,
     sample_count: int,
-    nonnegative: bool = True,
+    critical_value: float = 1.96,
 ) -> list[float]:
     if sample_count < 2:
         return [mean, mean]
-    margin = 1.96 * sqrt(max(0.0, variance) / sample_count)
-    lower = mean - margin
-    return [max(0.0, lower) if nonnegative else lower, mean + margin]
+    margin = critical_value * float(np.sqrt(max(0.0, variance) / sample_count))
+    return [mean - margin, mean + margin]
+
+
+def _bootstrap_interval(values: np.ndarray, seed: int, resamples: int = 2_000) -> list[float]:
+    if len(values) == 0:
+        return [0.0, 0.0]
+    if len(values) == 1:
+        value = float(values[0])
+        return [value, value]
+    rng = np.random.default_rng(seed)
+    indexes = rng.integers(0, len(values), size=(resamples, len(values)))
+    means = values[indexes].mean(axis=1)
+    return [float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975))]
 
 
 def run_monte_carlo(
@@ -90,9 +102,9 @@ def run_monte_carlo(
             strategy,
             combinations_per_set,
             sets_per_strategy,
-            seed + strategy_index * 1_000_003,
+            seed,
         )
-        for strategy_index, strategy in enumerate(STRATEGIES)
+        for strategy in STRATEGIES
     }
     masks = {
         strategy: _ticket_masks(strategy_sets)
@@ -100,73 +112,112 @@ def run_monte_carlo(
     }
     stats = {
         strategy: {
-            "any_prize": 0,
-            "prizes": 0.0,
-            "prizes_sq": 0.0,
+            "any_prize_by_set": np.zeros(sets_per_strategy, dtype=np.int64),
+            "prizes_by_set": np.zeros(sets_per_strategy, dtype=np.int64),
+            "draw_any_sum": 0.0,
+            "draw_any_sq_sum": 0.0,
+            "draw_prize_sum": 0.0,
+            "draw_prize_sq_sum": 0.0,
             "categories": {category: 0 for category in PRIZE_CATEGORIES},
         }
         for strategy in STRATEGIES
     }
-    comparisons = {
-        strategy: {"difference": 0.0, "difference_sq": 0.0}
-        for strategy in STRATEGIES
-        if strategy != "random"
-    }
 
     rng = np.random.default_rng(seed)
+    paired_differences_sum = {strategy: 0.0 for strategy in STRATEGIES if strategy != "random"}
+    paired_differences_sq_sum = {
+        strategy: 0.0 for strategy in STRATEGIES if strategy != "random"
+    }
     for start in range(0, simulations, chunk_size):
         size = min(chunk_size, simulations - start)
         draw_main, draw_euro = _draw_masks(rng, size)
-        selected_set_indexes = rng.integers(0, sets_per_strategy, size=size)
-        prize_counts_by_strategy: dict[Strategy, np.ndarray] = {}
-
+        draw_prize_means: dict[Strategy, np.ndarray] = {}
         for strategy in STRATEGIES:
             main_masks, euro_masks = masks[strategy]
-            selected_main = main_masks[selected_set_indexes]
-            selected_euro = euro_masks[selected_set_indexes]
-            main_matches = np.sum(
-                selected_main * draw_main[:, None, :],
-                axis=2,
-            )
-            euro_matches = np.sum(
-                selected_euro * draw_euro[:, None, :],
-                axis=2,
-            )
-            prize_mask = np.zeros_like(main_matches, dtype=bool)
-            for category in PRIZE_CATEGORIES:
-                category_hits = (main_matches == category[0]) & (euro_matches == category[1])
-                stats[strategy]["categories"][category] += int(category_hits.sum())
-                prize_mask |= category_hits
+            prize_counts_by_draw = np.zeros(size, dtype=np.float64)
+            any_prize_by_draw = np.zeros(size, dtype=np.float64)
+            for set_index in range(sets_per_strategy):
+                main_matches = np.sum(
+                    main_masks[set_index][None, :, :] * draw_main[:, None, :],
+                    axis=2,
+                )
+                euro_matches = np.sum(
+                    euro_masks[set_index][None, :, :] * draw_euro[:, None, :],
+                    axis=2,
+                )
+                prize_mask = np.zeros_like(main_matches, dtype=bool)
+                for category in PRIZE_CATEGORIES:
+                    category_hits = (
+                        (main_matches == category[0]) & (euro_matches == category[1])
+                    )
+                    stats[strategy]["categories"][category] += int(category_hits.sum())
+                    prize_mask |= category_hits
 
-            prize_counts = prize_mask.sum(axis=1).astype(float)
-            prize_counts_by_strategy[strategy] = prize_counts
-            stats[strategy]["any_prize"] += int(np.count_nonzero(prize_counts))
-            stats[strategy]["prizes"] += float(prize_counts.sum())
-            stats[strategy]["prizes_sq"] += float(np.square(prize_counts).sum())
+                prize_counts = prize_mask.sum(axis=1)
+                any_prize = (prize_counts > 0).astype(np.float64)
+                stats[strategy]["any_prize_by_set"][set_index] += int(any_prize.sum())
+                stats[strategy]["prizes_by_set"][set_index] += int(prize_counts.sum())
+                prize_counts_by_draw += prize_counts
+                any_prize_by_draw += any_prize
 
-        random_counts = prize_counts_by_strategy["random"]
-        for strategy in comparisons:
-            difference = prize_counts_by_strategy[strategy] - random_counts
-            comparisons[strategy]["difference"] += float(difference.sum())
-            comparisons[strategy]["difference_sq"] += float(np.square(difference).sum())
+            prize_counts_by_draw /= sets_per_strategy
+            any_prize_by_draw /= sets_per_strategy
+            draw_prize_means[strategy] = prize_counts_by_draw
+            stats[strategy]["draw_any_sum"] += float(any_prize_by_draw.sum())
+            stats[strategy]["draw_any_sq_sum"] += float(np.square(any_prize_by_draw).sum())
+            stats[strategy]["draw_prize_sum"] += float(prize_counts_by_draw.sum())
+            stats[strategy]["draw_prize_sq_sum"] += float(np.square(prize_counts_by_draw).sum())
+
+        for strategy in STRATEGIES:
+            if strategy == "random":
+                continue
+            differences = draw_prize_means[strategy] - draw_prize_means["random"]
+            paired_differences_sum[strategy] += float(differences.sum())
+            paired_differences_sq_sum[strategy] += float(np.square(differences).sum())
 
     results: dict[str, Any] = {}
-    for strategy in STRATEGIES:
+    for strategy_index, strategy in enumerate(STRATEGIES):
         aggregate = stats[strategy]
-        prize_mean = aggregate["prizes"] / simulations
-        prize_variance = aggregate["prizes_sq"] / simulations - prize_mean**2
-        any_probability = aggregate["any_prize"] / simulations
-        any_variance = any_probability * (1.0 - any_probability)
+        prize_means_by_set = aggregate["prizes_by_set"] / simulations
+        any_probabilities_by_set = aggregate["any_prize_by_set"] / simulations
+        prize_mean = aggregate["draw_prize_sum"] / simulations
+        prize_variance = (
+            aggregate["draw_prize_sq_sum"] / simulations - prize_mean**2
+        )
+        any_probability = aggregate["draw_any_sum"] / simulations
+        any_variance = (
+            aggregate["draw_any_sq_sum"] / simulations - any_probability**2
+        )
+        interval_seed = seed + strategy_index * 1_000_003 + 97_001
         set_metrics = [spread_metrics(tickets) for tickets in generated_sets[strategy]]
         result: dict[str, Any] = {
             "probability_at_least_one_prize": any_probability,
-            "probability_ci95": _confidence_interval(any_probability, any_variance, simulations),
+            "probability_ci95": _normal_interval(
+                any_probability,
+                any_variance,
+                simulations,
+            ),
             "average_prizes_per_set": prize_mean,
             "average_prizes_variance": max(0.0, prize_variance),
-            "average_prizes_ci95": _confidence_interval(prize_mean, prize_variance, simulations),
+            "average_prizes_ci95": _normal_interval(
+                prize_mean,
+                prize_variance,
+                simulations,
+            ),
+            "between_set_prize_variance": float(np.var(prize_means_by_set, ddof=1))
+            if sets_per_strategy > 1
+            else 0.0,
+            "between_set_prize_ci95": _bootstrap_interval(
+                prize_means_by_set,
+                interval_seed + 1,
+            ),
+            "between_set_any_prize_ci95": _bootstrap_interval(
+                any_probabilities_by_set,
+                interval_seed,
+            ),
             "category_probabilities": {
                 f"{category[0]}+{category[1]}": aggregate["categories"][category]
-                / (simulations * combinations_per_set)
+                / (simulations * sets_per_strategy * combinations_per_set)
                 for category in PRIZE_CATEGORIES
             },
             "mean_main_number_coverage": float(
@@ -183,20 +234,42 @@ def run_monte_carlo(
             ),
         }
         if strategy != "random":
-            difference_mean = comparisons[strategy]["difference"] / simulations
+            difference_mean = paired_differences_sum[strategy] / simulations
             difference_variance = (
-                comparisons[strategy]["difference_sq"] / simulations - difference_mean**2
+                paired_differences_sq_sum[strategy] / simulations - difference_mean**2
             )
+            comparison_count = len(STRATEGIES) - 1
+            critical_value = NormalDist().inv_cdf(
+                1 - 0.05 / (2 * comparison_count)
+            )
+            standard_error = sqrt(max(0.0, difference_variance) / simulations)
+            z_score = difference_mean / standard_error if standard_error else 0.0
+            p_value = erfc(abs(z_score) / sqrt(2.0)) if standard_error else 1.0
             result["mean_prize_difference_vs_random"] = difference_mean
-            result["difference_ci95"] = _confidence_interval(
+            result["difference_ci95"] = _normal_interval(
                 difference_mean,
                 difference_variance,
                 simulations,
-                nonnegative=False,
+                critical_value,
+            )
+            result["difference_p_value"] = p_value
+            result["difference_bonferroni_p_value"] = min(
+                1.0,
+                p_value * comparison_count,
+            )
+            random_means = stats["random"]["prizes_by_set"] / simulations
+            paired_differences = prize_means_by_set - random_means
+            result["between_set_difference_ci95"] = _bootstrap_interval(
+                paired_differences,
+                interval_seed + 2,
             )
         results[strategy] = result
 
-    analytical = analytical_prize_probabilities()
+    analytical_by_pool = {
+        pool_size: analytical_prize_probabilities(pool_size)
+        for pool_size in (8, 10, 12)
+    }
+    analytical = analytical_by_pool[12]
     single_prize_probability = sum(analytical.values())
     return {
         "simulations": simulations,
@@ -204,6 +277,15 @@ def run_monte_carlo(
         "sets_per_strategy": sets_per_strategy,
         "seed": seed,
         "chunk_size": chunk_size,
+        "smart_spread_candidates_per_choice": smart_spread_candidate_count(
+            combinations_per_set
+        ),
+        "uncertainty_design": (
+            "Primary CIs use independent simulated draws after averaging all generated sets. "
+            "The three strategy-difference CIs and p-values are Bonferroni-corrected. "
+            "Between-set bootstrap intervals are descriptive and all strategies use the "
+            "same simulated draws."
+        ),
         "strategies": results,
         "analytical_control": {
             "single_ticket_any_prize": single_prize_probability,
@@ -212,6 +294,13 @@ def run_monte_carlo(
             "category_probabilities": {
                 f"{category[0]}+{category[1]}": analytical[category]
                 for category in PRIZE_CATEGORIES
+            },
+            "historical_category_probabilities": {
+                str(pool_size): {
+                    f"{category[0]}+{category[1]}": probabilities[category]
+                    for category in PRIZE_CATEGORIES
+                }
+                for pool_size, probabilities in analytical_by_pool.items()
             },
             "note": "At 1,000,000 simulations, zero or very few jackpots is expected; do not infer jackpot superiority.",
         },

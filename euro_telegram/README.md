@@ -94,7 +94,7 @@ BOT_STATE_PATH=data/telegram_offset.txt
 ```
 
 `RUN_DAY` accepteert één dag of een kommagescheiden lijst. Gebruik HTTPS-proxy- of netwerkinstellingen alleen buiten dit project wanneer de VPS dat vereist; leg geen tokens in logs vast.
-
+De project-`.gitignore` sluit `.env`, `.venv`, databases, databaseback-ups, Telegram-offsets, logs, pytest-caches en egg-info uit.
 ## Database en datakwaliteit
 
 Controle:
@@ -167,6 +167,7 @@ python -m euro simulate --simulations 1000000 --count 10 --sets-per-strategy 20 
 De tool:
 
 - Genereert meerdere onafhankelijke sets per strategie.
+- Bereken betrouwbaarheidsintervallen op setniveau; herhaalde tickets en simulaties binnen een set worden niet als pseudoreplicatie behandeld.
 - Past dezelfde gesimuleerde trekkingen toe op alle strategieën.
 - Bepaalt alle twaalf officiële prijscategorieën.
 - Rapporteert kans op minimaal één prijs, gemiddeld aantal prijzen, variantie, 95%-intervallen, nummerdekking en overlap.
@@ -182,7 +183,7 @@ Een miljoen simulaties is onvoldoende voor betrouwbare empirische conclusies ove
 python -m euro backtest --count 10 --seeds 5 --seed 2026 --min-training 208 --json-out reports/backtest.json
 ```
 
-Per beoogde trekking gebruikt de analyzer uitsluitend eerdere trekkingen. De historische Euro-pool wordt per datum toegepast. Iedere strategie krijgt hetzelfde aantal combinaties en dezelfde seedserie. Resultaten bevatten onzekerheid, Bonferroni-gecorrigeerde vergelijkingen, alle prijscategorieën en dekking. Er worden geen financiële rendementen berekend: betrouwbare historische ticketprijzen, uitbetalingen en kosten ontbreken.
+Per beoogde trekking gebruikt de analyzer uitsluitend eerdere trekkingen. De historische Euro-pool wordt per datum toegepast. Iedere strategie krijgt hetzelfde aantal combinaties en dezelfde seedserie. Meerdere seeds worden per trekking gemiddeld voordat betrouwbaarheidsintervallen worden berekend. Newey-West-variantie houdt rekening met mogelijke autocorrelatie tussen opeenvolgende trek­kingen; Bonferroni corrigeert de drie strategievergelijkingen. Er worden geen financiële rendementen berekend: betrouwbare historische ticketprijzen, uitbetalingen en kosten ontbreken.
 
 ## Telegram
 
