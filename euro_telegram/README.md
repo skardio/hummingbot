@@ -97,13 +97,19 @@ BOT_STATE_PATH=data/telegram_offset.txt
 De project-`.gitignore` sluit `.env`, `.venv`, databases, databaseback-ups, Telegram-offsets, logs, pytest-caches en egg-info uit.
 ## Database en datakwaliteit
 
-Controle:
+Productiecontrole met volledige historie vanaf 23-03-2012:
 
 ```bash
 python -m euro check-data
 ```
 
-De controle rapporteert ontbrekende geplande trekkingsdatums, ongeldige nummerbereiken en verschillen tussen `source_year` en de datum. De database wordt alleen bij de eerste vereiste schemamigratie aangepast.
+Voor een bewust gedeeltelijke dataset, bijvoorbeeld een gerichte test of analyse:
+
+```bash
+python -m euro check-data --allow-partial-history
+```
+
+De gedeeltelijke modus verslapt alleen de eis dat de data bij de eerste trekking begint. Lege, verouderde of beschadigde data wordt nog steeds afgekeurd. De controle rapporteert ontbrekende geplande trekkingsdatums, ongeldige nummerbereiken en verschillen tussen `source_year` en de datum. De database wordt alleen bij de eerste vereiste schemamigratie aangepast.
 
 Bij een migratie van de oude `UNIQUE`-beperking op volledige combinaties gebeurt dit transactioneel:
 

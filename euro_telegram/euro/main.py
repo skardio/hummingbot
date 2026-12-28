@@ -223,7 +223,15 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--text", default="Telegram test vanuit Euro bot.")
 
     sub.add_parser("telegram-check", help="Check Telegram env vars and bot API connection")
-    sub.add_parser("check-data", help="Validate draw dates and historical number ranges")
+    check_data = sub.add_parser(
+        "check-data",
+        help="Validate a production database with complete history from the first draw",
+    )
+    check_data.add_argument(
+        "--allow-partial-history",
+        action="store_true",
+        help="Allow a deliberately partial historical dataset",
+    )
 
     simulation = sub.add_parser("simulate", help="Compare all strategies with Monte Carlo")
     simulation.add_argument("--simulations", type=int, default=10_000)
@@ -285,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
                 or quality["stale"]
                 or quality["invalid_rows"]
                 or quality["missing_draw_dates"]
+                or (quality["partial_history"] and not args.allow_partial_history)
             ):
                 return 1
         elif args.command == "simulate":

@@ -3,10 +3,11 @@ from __future__ import annotations
 import sqlite3
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from euro.database import DrawDatabase
-from euro.main import refresh_data
+from euro.main import main, refresh_data
 from euro.models import Draw
 from euro.rules import expected_draw_dates
 from euro.scraper import EuroScraper, ScrapeError
@@ -143,6 +144,108 @@ def test_quality_report_allows_recent_delayed_publication(tmp_path: Path) -> Non
     assert report["stale"] is False
     assert report["pending_publication_draw_dates"] == ["2026-12-29"]
     assert report["missing_draw_dates"] == []
+
+
+def _insert_raw_dates(database: DrawDatabase, draw_dates: list[str | None]) -> None:
+    with database.connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO draws (
+                draw_date,
+                main_1, main_2, main_3, main_4, main_5,
+                euro_1, euro_2,
+                source_year, source_url, scraped_at
+            ) VALUES (?, 1, 2, 3, 4, 5, 1, 2, 2012, 'test', 'test')
+            """,
+            [(draw_date,) for draw_date in draw_dates],
+        )
+
+
+@pytest.mark.parametrize("invalid_date", ["not-an-iso-date", "", None])
+def test_quality_report_handles_individual_invalid_dates(
+    tmp_path: Path,
+    invalid_date: str | None,
+) -> None:
+    database = DrawDatabase(tmp_path / "euro.sqlite")
+    database.initialize()
+    _insert_raw_dates(database, [invalid_date])
+
+    report = database.data_quality_report(as_of=date(2012, 3, 30))
+
+    assert report["rows"] == 1
+    assert report["valid_dates"] == 0
+    assert report["first_draw"] is None
+    assert report["latest_draw"] is None
+    assert len(report["invalid_rows"]) == 1
+
+
+def test_quality_report_uses_valid_dates_and_reports_all_invalid_rows(
+    tmp_path: Path,
+) -> None:
+    database = DrawDatabase(tmp_path / "euro.sqlite")
+    database.initialize()
+    _insert_raw_dates(database, ["2012-03-23", "bad-date", "", None])
+
+    report = database.data_quality_report(
+        as_of=date(2012, 3, 30),
+        publication_grace_days=0,
+    )
+
+    assert report["rows"] == 4
+    assert report["valid_dates"] == 1
+    assert report["first_draw"] == "2012-03-23"
+    assert report["latest_draw"] == "2012-03-23"
+    assert report["missing_draw_dates"] == ["2012-03-30"]
+    assert len(report["invalid_rows"]) == 3
+
+
+def test_quality_report_returns_report_when_all_dates_are_invalid(tmp_path: Path) -> None:
+    database = DrawDatabase(tmp_path / "euro.sqlite")
+    database.initialize()
+    _insert_raw_dates(database, ["bad-date", "", None])
+
+    report = database.data_quality_report(as_of=date(2012, 3, 30))
+
+    assert report["rows"] == 3
+    assert report["empty_database"] is False
+    assert report["valid_dates"] == 0
+    assert report["first_draw"] is None
+    assert report["latest_draw"] is None
+    assert len(report["invalid_rows"]) == 3
+
+
+def test_check_data_rejects_partial_history_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = SimpleNamespace(
+        log_file=Path("test.log"),
+        telegram_bot_token=None,
+        db_path=Path("test.sqlite"),
+    )
+    quality = {
+        "empty_database": False,
+        "stale": False,
+        "invalid_rows": [],
+        "missing_draw_dates": [],
+        "partial_history": True,
+    }
+
+    class PartialDatabase:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def initialize(self) -> None:
+            return None
+
+        def data_quality_report(self) -> dict:
+            return quality
+
+    monkeypatch.setattr("euro.main.load_config", lambda _path: config)
+    monkeypatch.setattr("euro.main.setup_logging", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("euro.main.DrawDatabase", PartialDatabase)
+
+    assert main(["check-data"]) == 1
+    assert main(["check-data", "--allow-partial-history"]) == 0
 
 
 def test_delayed_publication_is_not_reported_as_success(monkeypatch: pytest.MonkeyPatch) -> None:

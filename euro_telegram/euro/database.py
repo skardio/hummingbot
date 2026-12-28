@@ -9,7 +9,7 @@ from typing import Any
 import pandas as pd
 
 from .models import ComboKey, Draw
-from .rules import expected_draw_dates, validate_draw_numbers
+from .rules import FIRST_DRAW, expected_draw_dates, validate_draw_numbers
 
 LOGGER = logging.getLogger(__name__)
 
@@ -224,11 +224,18 @@ class DrawDatabase:
         df = self.load_dataframe()
         errors: list[str] = []
         duplicates = 0
+        valid_dates: set[date] = set()
         if not df.empty:
             duplicates = int(df.duplicated("draw_date").sum())
             for row in df.itertuples(index=False):
                 try:
                     draw_date = date.fromisoformat(row.draw_date)
+                except (TypeError, ValueError) as exc:
+                    errors.append(f"invalid draw_date {row.draw_date!r}: {exc}")
+                    continue
+
+                valid_dates.add(draw_date)
+                try:
                     validate_draw_numbers(
                         draw_date,
                         (row.main_1, row.main_2, row.main_3, row.main_4, row.main_5),
@@ -239,28 +246,24 @@ class DrawDatabase:
                 except (TypeError, ValueError) as exc:
                     errors.append(f"{row.draw_date}: {exc}")
 
-        existing_dates = (
-            {date.fromisoformat(value) for value in df["draw_date"]}
-            if not df.empty
-            else set()
-        )
-        first = min(existing_dates) if existing_dates else None
-        latest = max(existing_dates) if existing_dates else None
+        first = min(valid_dates) if valid_dates else None
+        latest = max(valid_dates) if valid_dates else None
         expected_completed: list[date] = []
         missing: list[date] = []
         if first:
             expected_completed = expected_draw_dates(first, cutoff)
-            missing = [draw_date for draw_date in expected_completed if draw_date not in existing_dates]
+            missing = [draw_date for draw_date in expected_completed if draw_date not in valid_dates]
         expected_latest = max(expected_completed) if expected_completed else None
         pending = [
             draw_date
             for draw_date in expected_draw_dates(first or cutoff, cutoff + timedelta(days=publication_grace_days))
-            if first and draw_date not in existing_dates and draw_date > cutoff
+            if first and draw_date not in valid_dates and draw_date > cutoff
         ]
         return {
             "rows": len(df),
-            "empty_database": not existing_dates,
-            "partial_history": bool(first and first > min(expected_draw_dates())),
+            "valid_dates": len(valid_dates),
+            "empty_database": df.empty,
+            "partial_history": bool(first and first > FIRST_DRAW),
             "stale": bool(expected_latest and (latest is None or latest < expected_latest)),
             "as_of": (as_of or date.today()).isoformat(),
             "publication_grace_days": publication_grace_days,
