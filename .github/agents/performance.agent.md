@@ -41,6 +41,8 @@ Leg fasegrenzen vast: BUY-completion, eerste positieve snapshot, volgende BUY, S
 
 Voor uitsluitend de vaste Bitget-cohort van 27–29 november 2026 kan de bestaande read-only `multi_coin_grid_pro/tools/analyze_bitget_recovery.py` worden hergebruikt. Voor een nieuwe run gelden zijn historische defaults en verplichte referentie-executors niet; gebruik dan Evidence Engine of gerichte executorquery's. Voor spread/volume/risk-bucketcohorts met entrytelemetrie gebruik je de bestaande read-only `multi_coin_grid_pro/tools/analyze_spread_volume_profitability.py`; dit is expliciet een filterobservatie op uitgevoerde executors, geen backtest en geen live-entrymodel.
 
+Gebruik voor het gebalanceerde scenario `balanced_v1m_s0.08` (1M en maximaal 0,08%). Meld uitgesloten ongeldige spreads en vergelijk het behoud bij een spreadgrens binnen dezelfde bucket en periode.
+
 ## Uitvoer
 
 Kort overzicht met periode/cohort, aantal gesloten grids én fills, financieel resultaat met kwaliteit, relevante afwijkingen en één volgende stap. Bewaar gebruikte filters, policyversie en bronverwijzingen voor hergebruik. Geen causale claim dat BUY 3, een regime of een bug het verlies veroorzaakt zonder aanvullend bewijs.

@@ -7,6 +7,7 @@ current market values are used to backfill missing historical entries.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import random
@@ -21,10 +22,14 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from tools.evidence.db import read_only_connection  # noqa: E402
+_EVIDENCE_DB_PATH = ROOT / "tools" / "evidence" / "db.py"
+_EVIDENCE_SPEC = importlib.util.spec_from_file_location("_arbi_evidence_db", _EVIDENCE_DB_PATH)
+if _EVIDENCE_SPEC is None or _EVIDENCE_SPEC.loader is None:
+    raise ImportError(f"cannot load Evidence Engine reader from {_EVIDENCE_DB_PATH}")
+_EVIDENCE_DB = importlib.util.module_from_spec(_EVIDENCE_SPEC)
+sys.modules[_EVIDENCE_SPEC.name] = _EVIDENCE_DB
+_EVIDENCE_SPEC.loader.exec_module(_EVIDENCE_DB)
+read_only_connection = _EVIDENCE_DB.read_only_connection
 
 ZERO = Decimal("0")
 CLOSE_NAMES = {
@@ -175,6 +180,10 @@ def load_observations(database: Path) -> tuple[list[Observation], dict[str, Any]
             if missing or row["close_timestamp"] is None:
                 reconciliation["excluded_missing_or_open"] += 1
                 continue
+            spread = dec(custom["entry_bucket_spread_pct"], default=Decimal("NaN"))
+            if not spread.is_finite() or spread < ZERO:
+                reconciliation["excluded_invalid_spread"] += 1
+                continue
             actual_buy_quote, buy_orders, fill_ids = unique_buy_orders(custom)
             if buy_orders == 0 or actual_buy_quote <= 0:
                 reconciliation["excluded_zero_buy"] += 1
@@ -200,7 +209,7 @@ def load_observations(database: Path) -> tuple[list[Observation], dict[str, Any]
                 close_type=CLOSE_NAMES.get(int(row["close_type"] or 0), str(row["close_type"])),
                 bucket=str(custom["entry_risk_bucket"]),
                 volume=dec(custom["entry_bucket_volume_24h_quote"]),
-                spread_pct=dec(custom["entry_bucket_spread_pct"]),
+                spread_pct=spread,
                 bucket_limit=dec(custom["entry_bucket_limit_quote"]),
                 reservation=dec(custom["entry_financial_reservation"]),
                 effective_buy_cap=int(custom["entry_effective_buy_cap"]),
@@ -298,12 +307,15 @@ def scenarios(records: Sequence[Observation]) -> dict[str, Any]:
 
 
 def bucket_spread_metrics(records: Sequence[Observation]) -> dict[str, dict[str, Any]]:
+    by_bucket: dict[str, list[Observation]] = defaultdict(list)
+    for record in records:
+        by_bucket[record.bucket].append(record)
     return {
         f"{bucket}_s<={spread:.2f}%": metric_bundle(
-            [r for r in records if r.bucket == bucket and r.spread_pct <= Decimal(str(spread))],
-            records,
+            [r for r in members if r.spread_pct <= Decimal(str(spread))],
+            members,
         )
-        for bucket in sorted({r.bucket for r in records})
+        for bucket, members in sorted(by_bucket.items())
         for spread in SPREAD_THRESHOLDS
     }
 
@@ -320,7 +332,7 @@ def scenario_validate(records: Sequence[Observation]) -> dict[str, Any]:
     development, validation = records[:split], records[split:]
     specs = {
         "conservative_v2m_s0.10": (2_000_000, Decimal("0.10")),
-        "balanced_v750k_s0.08": (750_000, Decimal("0.08")),
+        "balanced_v1m_s0.08": (1_000_000, Decimal("0.08")),
         "aggressive_v750k_s0.10": (750_000, Decimal("0.10")),
         "current_v750k_s0.20": (750_000, Decimal("0.20")),
     }
@@ -473,7 +485,7 @@ def run(database: Path, root: Path, recent_n: int) -> dict[str, Any]:
         "scenarios_all": scenarios(observations),
         "scenarios_recent": scenarios(recent),
         "by_bucket": group_metrics(observations, observations, lambda r: r.bucket),
-        "recent_by_bucket": group_metrics(recent, observations, lambda r: r.bucket),
+        "recent_by_bucket": group_metrics(recent, recent, lambda r: r.bucket),
         "bucket_spread": bucket_spread_metrics(observations),
         "recent_bucket_spread": bucket_spread_metrics(recent),
         "by_buy_count": group_metrics(observations, observations, lambda r: f"BUY_{r.unique_buy_orders}"),
