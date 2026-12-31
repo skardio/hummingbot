@@ -13,6 +13,11 @@
 
 controller_name: spot_grid_okx
 log_level: INFO
+adaptive_buy_enabled: false
+adaptive_buy_start_number: 2
+adaptive_buy_recheck_interval_seconds: 30
+adaptive_buy_max_defer_seconds: 300
+adaptive_buy_open_recheck_seconds: 30
 
 # ==============================================================================
 # DEBUG & TRACING

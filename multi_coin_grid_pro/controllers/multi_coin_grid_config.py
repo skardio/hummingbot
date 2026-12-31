@@ -1272,6 +1272,51 @@ class MultiCoinGridConfig(ControllerConfigBase):
         json_schema_extra={"is_updatable": True}
     )
 
+    adaptive_buy_enabled: bool = Field(
+        default=False,
+        client_data=ClientFieldData(
+            prompt=lambda mi: "Reassess additional BUY orders sequentially (true/false): ",
+            prompt_on_new=False,
+        ),
+        json_schema_extra={"is_updatable": True},
+    )
+    adaptive_buy_start_number: int = Field(
+        default=2,
+        ge=1,
+        client_data=ClientFieldData(
+            prompt=lambda mi: "First BUY number requiring adaptive reassessment: ",
+            prompt_on_new=False,
+        ),
+        json_schema_extra={"is_updatable": False},
+    )
+    adaptive_buy_recheck_interval_seconds: int = Field(
+        default=30,
+        ge=1,
+        client_data=ClientFieldData(
+            prompt=lambda mi: "Seconds between deferred adaptive BUY reassessments: ",
+            prompt_on_new=False,
+        ),
+        json_schema_extra={"is_updatable": True},
+    )
+    adaptive_buy_max_defer_seconds: int = Field(
+        default=300,
+        ge=1,
+        client_data=ClientFieldData(
+            prompt=lambda mi: "Maximum seconds an adaptive BUY may remain deferred: ",
+            prompt_on_new=False,
+        ),
+        json_schema_extra={"is_updatable": True},
+    )
+    adaptive_buy_open_recheck_seconds: int = Field(
+        default=30,
+        ge=1,
+        client_data=ClientFieldData(
+            prompt=lambda mi: "Seconds between reassessments of an open adaptive BUY: ",
+            prompt_on_new=False,
+        ),
+        json_schema_extra={"is_updatable": True},
+    )
+
     # Item 7: Dynamic Take-Profit — adjust TP based on trend strength
     use_dynamic_take_profit: bool = Field(
         default=False,

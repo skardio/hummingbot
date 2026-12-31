@@ -589,6 +589,11 @@ def test_bitget_grid_action_embeds_exact_cap_aware_plan():
     assert action is not None
     info = action.executor_config.custom_info
     assert info["cap_aware_reservation_enabled"] is True
+    assert info["adaptive_buy_enabled"] is True
+    assert info["adaptive_buy_start_number"] == 2
+    assert info["adaptive_buy_recheck_interval_seconds"] == 30
+    assert info["adaptive_buy_max_defer_seconds"] == 300
+    assert info["adaptive_buy_open_recheck_seconds"] == 30
     assert D(info["theoretical_grid_budget"]) == D("127.5")
     assert D(info["financial_reservation"]) == D("36.42")
     assert info["executable_buy_levels"] == 2

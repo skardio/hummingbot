@@ -80,3 +80,45 @@ def test_unknown_event_type_is_rejected_without_raise(tmp_path):
     assert not writer.emit(_event(event_type="UNSAFE_UNKNOWN_EVENT"))
     assert writer.stats["dropped"] == 1
     writer.close()
+
+
+def test_writer_adds_adaptive_details_column_to_legacy_schema(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""CREATE TABLE DecisionTelemetryEvent (
+            event_id TEXT PRIMARY KEY, event_timestamp REAL NOT NULL,
+            event_type TEXT NOT NULL, exchange TEXT NOT NULL,
+            strategy TEXT NOT NULL, executor_id TEXT NOT NULL,
+            trading_pair TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE DecisionTelemetryHealth (
+            singleton_id INTEGER PRIMARY KEY, updated_at REAL NOT NULL,
+            enqueued INTEGER NOT NULL, written INTEGER NOT NULL,
+            dropped INTEGER NOT NULL, write_failures INTEGER NOT NULL
+        )""")
+    writer = DecisionTelemetryWriter(str(db_path))
+    assert writer.emit(_event(
+        "adaptive", event_type="ADAPTIVE_BUY_GATE",
+        details_json='{"buy_number":2,"decision":"ALLOW"}',
+    ))
+    assert writer.flush()
+    writer.close()
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(DecisionTelemetryEvent)")}
+        assert "details_json" in columns
+
+
+def test_adaptive_gate_details_are_durable(tmp_path):
+    db_path = tmp_path / "adaptive.db"
+    details = '{"buy_number":2,"decision":"DEFER","reason_code":"STALE_MARKET_DATA","attempts":1}'
+    writer = DecisionTelemetryWriter(str(db_path))
+    assert writer.emit(_event(
+        "adaptive", event_type="ADAPTIVE_BUY_GATE", details_json=details,
+    ))
+    assert writer.flush()
+    writer.close()
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT details_json FROM DecisionTelemetryEvent WHERE event_id='adaptive'"
+        ).fetchone()
+    assert row == (details,)

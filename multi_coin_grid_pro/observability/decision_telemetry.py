@@ -27,6 +27,7 @@ EVENT_TYPES = frozenset({
     "BUY_ORDER_CANCEL_CONFIRMED",
     "BUY_ORDER_CANCEL_FAILED",
     "BUY_CAP_REACHED",
+    "ADAPTIVE_BUY_GATE",
     "EXECUTOR_EXIT",
 })
 
@@ -61,6 +62,7 @@ class DecisionTelemetryEvent:
     trend_score: Optional[float] = None
     regime: Optional[str] = None
     regime_status: Optional[str] = None
+    details_json: Optional[str] = None
 
     def normalized(self) -> "DecisionTelemetryEvent":
         if self.event_type not in EVENT_TYPES:
@@ -188,7 +190,8 @@ class DecisionTelemetryWriter:
                 grid_score REAL,
                 trend_score REAL,
                 regime TEXT,
-                regime_status TEXT
+                regime_status TEXT,
+                details_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_decision_executor_time
                 ON DecisionTelemetryEvent(executor_id, event_timestamp);
@@ -206,6 +209,9 @@ class DecisionTelemetryWriter:
             );
             """
         )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(DecisionTelemetryEvent)")}
+        if "details_json" not in columns:
+            conn.execute("ALTER TABLE DecisionTelemetryEvent ADD COLUMN details_json TEXT")
         conn.commit()
 
     def _run(self) -> None:

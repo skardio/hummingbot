@@ -12986,6 +12986,174 @@ class MultiCoinGridController(ControllerBase):
                 }
         return list(completed.values())
 
+    def evaluate_adaptive_buy(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Side-effect-free, point-in-time decision for an additional BUY.
+
+        The caller owns order sequencing and persistence. This method only combines
+        already-loaded market, risk and executor state; it performs no network I/O.
+        """
+        symbol = str(request.get("trading_pair") or "")
+        executor_id = str(request.get("executor_id") or "")
+        connector = str(request.get("connector_name") or "")
+        buy_number = int(request.get("buy_number") or 0)
+        now = float(self.market_data_provider.time())
+        details: Dict[str, Any] = {
+            "timestamp": now,
+            "executor_id": executor_id,
+            "trading_pair": symbol,
+            "buy_number": buy_number,
+            "candidate_price": request.get("candidate_price"),
+            "candidate_amount_quote": request.get("candidate_amount_quote"),
+            "buy_1_fill_timestamp": request.get("first_buy_fill_timestamp"),
+            "time_since_buy_1": None,
+            "regime": getattr(self, "_last_detected_regime", None),
+            "volume_24h_quote": getattr(self, "pair_volumes", {}).get(symbol),
+            "spread_pct": None,
+            "spread_definition": "(ask-bid)/ask×100",
+            "risk_bucket": None,
+            "mtf_protection": None,
+            "mtf_conditions": None,
+            "drawdown_pct": request.get("position_pnl_pct"),
+            "effective_stop_loss_pct": request.get("effective_stop_loss_pct"),
+            "distance_to_stop_pct": None,
+            "reservation": request.get("financial_reservation"),
+            "incremental_exposure": "0",
+            "reattempt": 0,
+        }
+
+        def finish(decision: str, reason_code: str) -> Dict[str, Any]:
+            details["decision"] = decision
+            details["reason_code"] = reason_code
+            return {"decision": decision, "reason_code": reason_code, **details}
+
+        expected_connector = str(getattr(self.config, "connector_name", ""))
+        owned = self.active_coins.get(symbol) == executor_id
+        if not owned:
+            matching = next((e for e in (self.executors_info or []) if e.id == executor_id), None)
+            owned = bool(matching and matching.is_active and getattr(matching.config, "trading_pair", None) == symbol)
+        if not owned or connector != expected_connector:
+            return finish("BLOCK", "ADAPTIVE_BUY_OWNERSHIP_MISMATCH")
+        cap = int(request.get("configured_cap") or 0)
+        if cap <= 0 or buy_number > cap:
+            return finish("BLOCK", "ADAPTIVE_BUY_HARD_CAP")
+
+        try:
+            amount = Decimal(str(request.get("candidate_amount_quote") or 0))
+            price = Decimal(str(request.get("candidate_price") or 0))
+            reservation = Decimal(str(request.get("financial_reservation") or 0))
+            commitments = request.get("buy_level_commitments") or {}
+            commitment = Decimal(str(commitments.get(str(request.get("level_id"))) or 0))
+            executable = int(request.get("executable_buy_levels") or cap)
+            executable_commitments = sum(
+                (Decimal(str(commitments.get(f"L{i}") or 0)) for i in range(executable)),
+                Decimal("0"),
+            )
+        except (ArithmeticError, TypeError, ValueError):
+            return finish("BLOCK", "ADAPTIVE_BUY_INVALID_COMMITMENT")
+        if amount <= 0 or price <= 0 or reservation <= 0 or commitment != amount:
+            return finish("BLOCK", "ADAPTIVE_BUY_COMMITMENT_MISMATCH")
+        if executable <= 0 or executable > cap or executable_commitments != reservation:
+            return finish("BLOCK", "ADAPTIVE_BUY_RESERVATION_MISMATCH")
+        details["reserved_cap_commitments"] = str(executable_commitments)
+        details["bucket_limit_quote"] = request.get("entry_bucket_limit_quote")
+        details["bucket_headroom_after_reservation"] = request.get("entry_bucket_available_after")
+
+        first_fill = request.get("first_buy_fill_timestamp")
+        if buy_number > 1 and first_fill is None:
+            return finish("DEFER", "ADAPTIVE_BUY_FILL_TIME_UNAVAILABLE")
+        if first_fill is not None:
+            try:
+                first_fill_ts = float(first_fill)
+                details["buy_1_fill_timestamp"] = first_fill_ts
+                details["time_since_buy_1"] = max(0.0, now - first_fill_ts)
+            except (TypeError, ValueError):
+                return finish("DEFER", "ADAPTIVE_BUY_FILL_TIME_UNAVAILABLE")
+
+        if not getattr(self.risk_guard_v2, "trading_enabled", True):
+            return finish("BLOCK", "KILL_SWITCH_ACTIVE")
+        if (
+            self.circuit_breaker_active
+            or self.api_error_paused
+            or self.drawdown_tracker.is_paused
+            or getattr(self, "_risk_block_new_entries", False)
+        ):
+            return finish("BLOCK", "RISK_STATE_BLOCK")
+
+        trend = self.trend_calculator.get_trend(symbol) if self.trend_calculator else None
+        if trend is None:
+            return finish("DEFER", "TREND_UNAVAILABLE")
+        if not getattr(trend, "candles", None):
+            return finish("DEFER", "CANDLES_UNAVAILABLE")
+        trend_age = now - float(getattr(trend, "last_updated", 0) or 0)
+        details["trend_age_sec"] = trend_age
+        details["current_price"] = str(getattr(trend, "current_price", 0) or 0)
+        if trend_age < 0 or trend_age > max(1.0, float(getattr(self.config, "price_update_interval", 30)) * 3):
+            return finish("DEFER", "TREND_STALE")
+
+        freshness = None
+        if self.staleness_guard is None:
+            return finish("DEFER", "FRESHNESS_GUARD_UNAVAILABLE")
+        freshness = self.staleness_guard.is_data_fresh(symbol, require_price=True, require_orderbook=True)
+        details["freshness"] = {
+            "is_fresh": bool(freshness.is_fresh),
+            "details": getattr(freshness, "details", None),
+        }
+        if not freshness.is_fresh:
+            return finish("DEFER", "STALE_MARKET_DATA")
+
+        metrics = self._entry_market_metrics(symbol)
+        if metrics is None:
+            return finish("DEFER", "RISK_METRICS_UNAVAILABLE")
+        details["spread_pct"] = metrics.spread_pct
+        profile = self.bucket_tracker.profile_for(symbol, metrics=metrics)
+        details["risk_bucket"] = profile.bucket.value
+        details["bucket_reason"] = profile.reason
+
+        smart = self._evaluate_smart_entry_v2(
+            symbol,
+            side_effect_free=True,
+            order_size_quote=float(amount),
+        )
+        details["smart_entry"] = {
+            "allowed": bool(smart.get("allowed")),
+            "reason_code": smart.get("reason_code"),
+            "reason": smart.get("reason"),
+        }
+        indicators = smart.get("indicators")
+        if indicators is not None:
+            details["rsi"] = float(indicators.rsi_14)
+            details["atr_pct"] = float(indicators.atr_pct)
+            details["wick_ratio"] = float(indicators.wick_ratio)
+            details["trend_1h_pct"] = float(indicators.trend_1h_pct)
+            details["trend_4h_pct"] = float(indicators.trend_4h_pct)
+            details["trend_24h_pct"] = float(indicators.trend_24h_pct)
+            details["acceleration_pct"] = float(indicators.trend_1h_pct - indicators.trend_4h_pct)
+        if not smart.get("allowed"):
+            reason = str(smart.get("reason_code") or "SMART_ENTRY_BLOCK")
+            data_reasons = {"DATA_INSUFFICIENT", "DATA_UNAVAILABLE", "EVALUATION_ERROR"}
+            return finish("DEFER", reason if reason in data_reasons else f"SMART_ENTRY_{reason}")
+
+        mtf_protection = self._check_multi_timeframe_buy(symbol)
+        details["mtf_protection"] = bool(mtf_protection)
+        if not mtf_protection:
+            return finish("DEFER", "MTF_PROTECTION_BLOCK")
+        mtf_conditions = self._check_multi_timeframe_buy_conditions(symbol, fail_open_on_error=False)
+        details["mtf_conditions"] = bool(mtf_conditions)
+        if not mtf_conditions:
+            return finish("DEFER", "MTF_CONDITIONS_BLOCK")
+
+        try:
+            position_pnl = Decimal(str(request.get("position_pnl_pct") or 0))
+            stop_pct = Decimal(str(request.get("effective_stop_loss_pct") or 0))
+            distance = position_pnl + stop_pct
+            details["distance_to_stop_pct"] = str(distance)
+            if distance <= 0:
+                return finish("BLOCK", "EFFECTIVE_STOP_BREACHED")
+        except (ArithmeticError, TypeError, ValueError):
+            return finish("DEFER", "POSITION_RISK_UNAVAILABLE")
+
+        return finish("ALLOW", "ADAPTIVE_BUY_QUALITY_PASS")
+
     @staticmethod
     def _next_inactive_buy_level(
         executor: ExecutorInfo,
@@ -14044,6 +14212,17 @@ class MultiCoinGridController(ControllerBase):
                 "regime_telemetry_max_age_sec": float(getattr(self.config, 'regime_telemetry_max_age_seconds', 300)),
                 # FASE 1C: observational-only, independent from soft_risk_baseline_fills.
                 "post_fill_sampling_start_fill": int(getattr(self.config, 'post_fill_sampling_start_fill', 3)),
+                "adaptive_buy_enabled": bool(getattr(self.config, "adaptive_buy_enabled", False)),
+                "adaptive_buy_start_number": int(getattr(self.config, "adaptive_buy_start_number", 2)),
+                "adaptive_buy_recheck_interval_seconds": int(
+                    getattr(self.config, "adaptive_buy_recheck_interval_seconds", 30)
+                ),
+                "adaptive_buy_max_defer_seconds": int(
+                    getattr(self.config, "adaptive_buy_max_defer_seconds", 300)
+                ),
+                "adaptive_buy_open_recheck_seconds": int(
+                    getattr(self.config, "adaptive_buy_open_recheck_seconds", 30)
+                ),
                 # Generic decision telemetry. Only explicitly opted-in controllers populate this.
                 **decision_telemetry_config,
                 "configured_buy_cap": executor_open_order_cap,

@@ -14,6 +14,11 @@ buy_cap_activation_timestamp_utc: "2026-12-20T00:42:36+00:00"
 buy_cap_config_version: bitget-buy-cap-v2
 isolated_breaker_enabled: true  # Spot only, requires fresh market-wide evidence
 adaptive_buy_shadow_mode: true
+adaptive_buy_enabled: true
+adaptive_buy_start_number: 2
+adaptive_buy_recheck_interval_seconds: 30
+adaptive_buy_max_defer_seconds: 300
+adaptive_buy_open_recheck_seconds: 30
 decision_telemetry_enabled: true
 decision_telemetry_queue_size: 1000
 decision_telemetry_retention_days: 90

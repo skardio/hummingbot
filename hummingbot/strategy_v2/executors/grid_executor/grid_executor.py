@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 import logging
 import math
 import sys
@@ -363,6 +364,30 @@ class GridExecutor(ExecutorBase):
         self._decision_exit_emitted = False
         self._decision_telemetry = None
         self._initialize_decision_telemetry()
+        self._adaptive_buy_gate_states = copy.deepcopy(
+            initial_info.get("adaptive_buy_gate_states", {})
+        )
+        self._adaptive_buy_order_numbers = {
+            str(order_id): int(number)
+            for order_id, number in initial_info.get("adaptive_buy_order_numbers", {}).items()
+            if order_id and int(number) > 0
+        }
+        self._adaptive_buy_fill_timestamps = {
+            str(order_id): float(timestamp)
+            for order_id, timestamp in initial_info.get(
+                "adaptive_buy_fill_timestamps", {}
+            ).items()
+            if order_id and timestamp is not None
+        }
+        self._adaptive_buy_cancel_requested_ids = {
+            str(order_id)
+            for order_id in initial_info.get(
+                "adaptive_buy_cancel_requested_ids", []
+            )
+            if order_id
+        }
+        self._adaptive_buy_authorization = None
+        self._adaptive_open_review_times: Dict[str, float] = {}
 
         # ==============================================================================
         # FASE 1C: Post-fill-5 periodic shadow risk sampling (logging/DB only).
@@ -422,6 +447,22 @@ class GridExecutor(ExecutorBase):
             self._executed_open_order_ids = {str(order_id) for order_id in initial if order_id}
         if "_buy_cap_cancel_requested_ids" not in self.__dict__:
             self._buy_cap_cancel_requested_ids = set()
+        if "_adaptive_buy_cancel_requested_ids" not in self.__dict__:
+            self._adaptive_buy_cancel_requested_ids = {
+                str(order_id)
+                for order_id in custom_info.get(
+                    "adaptive_buy_cancel_requested_ids", []
+                )
+                if order_id
+            }
+        if "_adaptive_buy_fill_timestamps" not in self.__dict__:
+            self._adaptive_buy_fill_timestamps = {
+                str(order_id): float(timestamp)
+                for order_id, timestamp in custom_info.get(
+                    "adaptive_buy_fill_timestamps", {}
+                ).items()
+                if order_id and timestamp is not None
+            }
         if "_buy_cap_reached_emitted" not in self.__dict__:
             self._buy_cap_reached_emitted = False
         if "_decision_last_block_signature" not in self.__dict__:
@@ -465,6 +506,287 @@ class GridExecutor(ExecutorBase):
     def _configured_open_order_cap(self) -> Optional[int]:
         value = getattr(getattr(self, "config", None), "max_executed_open_orders", None)
         return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def _adaptive_buy_gate_enabled(self) -> bool:
+        custom = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
+        return custom.get("adaptive_buy_enabled") is True
+
+    def _adaptive_buy_start_number(self) -> int:
+        custom = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
+        try:
+            return max(1, int(custom.get("adaptive_buy_start_number", 2)))
+        except (TypeError, ValueError):
+            return 2
+
+    def _adaptive_buy_clock(self) -> float:
+        return float(self._strategy.current_timestamp)
+
+    def _adaptive_buy_controller(self):
+        controllers = getattr(self._strategy, "controllers", None) or {}
+        return controllers.get(str(self.config.controller_id))
+
+    def _adaptive_buy_state(self, buy_number: int) -> Dict:
+        states = getattr(self, "_adaptive_buy_gate_states", None)
+        if not isinstance(states, dict):
+            states = self._adaptive_buy_gate_states = {}
+        state = states.get(str(buy_number))
+        if not isinstance(state, dict):
+            state = states[str(buy_number)] = {
+                "buy_number": buy_number,
+                "decision": None,
+                "reason_code": None,
+                "first_defer_at": None,
+                "next_review_at": 0.0,
+                "attempts": 0,
+                "level_id": None,
+            }
+        return state
+
+    def _adaptive_buy_has_unresolved_open_order(self) -> bool:
+        for tracked in self._active_open_orders():
+            order = getattr(tracked, "order", None)
+            if order is None or not bool(getattr(order, "is_filled", False)):
+                return True
+        return False
+
+    def _adaptive_buy_candidate_blocked(self, level: GridLevel, buy_number: int) -> bool:
+        state = self._adaptive_buy_state(buy_number)
+        pinned_level = state.get("level_id")
+        if pinned_level and pinned_level != str(level.id):
+            return True
+        return state.get("decision") == "BLOCK"
+
+    def _evaluate_adaptive_buy(self, level: GridLevel, buy_number: int) -> str:
+        state = self._adaptive_buy_state(buy_number)
+        now = self._adaptive_buy_clock()
+        if self._adaptive_buy_candidate_blocked(level, buy_number):
+            return "BLOCK"
+        if state.get("level_id") is None:
+            state["level_id"] = str(level.id)
+
+        custom = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
+        interval = max(1.0, float(custom.get("adaptive_buy_recheck_interval_seconds", 30)))
+        max_defer = max(interval, float(custom.get("adaptive_buy_max_defer_seconds", 300)))
+        if state.get("decision") == "DEFER" and now < float(state.get("next_review_at") or 0):
+            return "DEFER"
+        first_defer_at = state.get("first_defer_at")
+        if state.get("decision") == "DEFER" and first_defer_at is not None and now - float(first_defer_at) >= max_defer:
+            state.update({"decision": "BLOCK", "reason_code": "ADAPTIVE_BUY_DEFER_EXPIRED"})
+            return "BLOCK"
+
+        state["attempts"] = int(state.get("attempts", 0)) + 1
+        controller = self._adaptive_buy_controller()
+        evaluator = getattr(controller, "evaluate_adaptive_buy", None)
+        if not callable(evaluator):
+            decision, reason = "DEFER", "ADAPTIVE_BUY_CONTROLLER_UNAVAILABLE"
+            details = {}
+        else:
+            try:
+                result = evaluator({
+                    "executor_id": str(self.config.id),
+                    "connector_name": str(self.config.connector_name),
+                    "trading_pair": str(self.config.trading_pair),
+                    "buy_number": buy_number,
+                    "level_id": str(level.id),
+                    "candidate_price": str(level.price),
+                    "candidate_amount_quote": str(level.amount_quote),
+                    "executed_buy_order_count": len(self._executed_open_order_ids),
+                    "first_buy_fill_timestamp": self._adaptive_buy_first_fill_timestamp(),
+                    "configured_cap": self._configured_open_order_cap(),
+                    "financial_reservation": custom.get("financial_reservation"),
+                    "entry_bucket_limit_quote": custom.get("entry_bucket_limit_quote"),
+                    "entry_bucket_available_after": custom.get("entry_bucket_available_after"),
+                    "quote_per_level": custom.get("quote_per_level"),
+                    "planned_grid_levels": custom.get("planned_grid_levels"),
+                    "executable_buy_levels": custom.get("executable_buy_levels"),
+                    "buy_level_commitments": custom.get("buy_level_commitments"),
+                    "position_size_quote": str(self.position_size_quote or 0),
+                    "position_size_base": str(self.position_size_base or 0),
+                    "position_pnl_pct": str(self.position_pnl_pct or 0),
+                    "average_entry_price": str(self.position_break_even_price or 0),
+                    "effective_stop_loss_pct": str(
+                        (self.config.triple_barrier_config.stop_loss or 0)
+                        if self.config.triple_barrier_config else 0
+                    ),
+                })
+                if not isinstance(result, dict):
+                    raise TypeError("adaptive BUY evaluator returned non-dict")
+                decision = str(result.get("decision") or "DEFER").upper()
+                reason = str(result.get("reason_code") or "ADAPTIVE_BUY_DATA_UNAVAILABLE")
+                details = {key: value for key, value in result.items() if key not in {"decision", "reason_code"}}
+                if decision not in {"ALLOW", "DEFER", "BLOCK"}:
+                    decision, reason = "DEFER", "ADAPTIVE_BUY_INVALID_DECISION"
+            except Exception as exc:
+                decision, reason, details = "DEFER", "ADAPTIVE_BUY_EVALUATION_ERROR", {
+                    "detail": str(exc),
+                }
+
+        state.update({
+            "decision": decision,
+            "reason_code": reason,
+            "last_evaluated_at": now,
+            "details": details,
+        })
+        if decision == "DEFER":
+            if state.get("first_defer_at") is None:
+                state["first_defer_at"] = now
+            state["next_review_at"] = now + interval
+        elif decision == "BLOCK":
+            state["first_defer_at"] = state.get("first_defer_at")
+            state["next_review_at"] = None
+        elif decision == "ALLOW":
+            state["first_defer_at"] = state.get("first_defer_at")
+            state["next_review_at"] = None
+            self._adaptive_buy_authorization = {
+                "buy_number": buy_number,
+                "level_id": str(level.id),
+                "amount_quote": str(level.amount_quote),
+                "authorized_at": now,
+            }
+        telemetry_details = {
+            **details,
+            "decision": decision,
+            "reason_code": reason,
+            "buy_number": buy_number,
+            "level_id": str(level.id),
+            "candidate_price": str(level.price),
+            "candidate_amount_quote": str(level.amount_quote),
+            "attempts": state["attempts"],
+            "first_defer_at": state.get("first_defer_at"),
+            "deadline_at": (
+                float(state["first_defer_at"])
+                + max(interval, float(custom.get("adaptive_buy_max_defer_seconds", 300)))
+                if state.get("first_defer_at") is not None else None
+            ),
+        }
+        self._emit_decision_telemetry(
+            "ADAPTIVE_BUY_GATE",
+            reason_code=reason,
+            details=telemetry_details,
+        )
+        self.logger().info(
+            "[ADAPTIVE_BUY_GATE] executor=%s pair=%s buy=%s level=%s decision=%s reason=%s",
+            self.config.id, self.config.trading_pair, buy_number, level.id, decision, reason,
+        )
+        return decision
+
+    def _adaptive_buy_first_fill_timestamp(self) -> Optional[float]:
+        timestamps = [
+            float(timestamp)
+            for timestamp in self._adaptive_buy_fill_timestamps.values()
+        ]
+        payloads = list(getattr(self, "_filled_orders", []))
+        initial_info = self.config.custom_info if isinstance(
+            self.config.custom_info, dict
+        ) else {}
+        payloads.extend(initial_info.get("active_buy_orders", []))
+        for level in getattr(self, "grid_levels", []):
+            tracked = getattr(level, "active_open_order", None)
+            order = getattr(tracked, "order", None)
+            if order is None:
+                continue
+            try:
+                payloads.append(order.to_json())
+            except (AttributeError, TypeError, ValueError):
+                continue
+        for tracked in getattr(self, "_retired_open_orders", {}).values():
+            order = getattr(tracked, "order", None)
+            if order is None:
+                continue
+            try:
+                payloads.append(order.to_json())
+            except (AttributeError, TypeError, ValueError):
+                continue
+        for payload in payloads:
+            if not isinstance(payload, dict):
+                continue
+            trade_type = str(payload.get("trade_type") or self.config.side.name)
+            if trade_type != self.config.side.name:
+                continue
+            for fill in (payload.get("order_fills") or {}).values():
+                if not isinstance(fill, dict) or fill.get("fill_timestamp") is None:
+                    continue
+                try:
+                    timestamp = float(fill["fill_timestamp"])
+                except (TypeError, ValueError):
+                    continue
+                timestamps.append(timestamp / 1000.0 if timestamp >= 1e11 else timestamp)
+        return min(timestamps) if timestamps else None
+
+    def _consume_adaptive_buy_authorization(self, level: GridLevel, buy_number: int) -> bool:
+        if not self._adaptive_buy_gate_enabled() or buy_number < self._adaptive_buy_start_number():
+            return True
+        authorization = self._adaptive_buy_authorization
+        self._adaptive_buy_authorization = None
+        if not isinstance(authorization, dict):
+            return False
+        if authorization.get("buy_number") != buy_number or authorization.get("level_id") != str(level.id):
+            return False
+        if authorization.get("amount_quote") != str(level.amount_quote):
+            return False
+        custom = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
+        max_age = min(1.0, max(0.1, float(custom.get("adaptive_buy_recheck_interval_seconds", 30))))
+        return self._adaptive_buy_clock() - float(authorization.get("authorized_at", 0.0)) <= max_age
+
+    def _cancel_adaptive_open_buy(self, tracked_order) -> None:
+        order_id = str(tracked_order.order_id)
+        connector = self._strategy.connectors.get(self.config.connector_name)
+        if (
+            connector
+            and getattr(connector, "accelerate_pending_cancel_polling", False)
+            and tracked_order.order is not None
+            and tracked_order.order.is_pending_cancel_confirmation is True
+        ):
+            return
+        now = self._adaptive_buy_clock()
+        counts = self._cancel_retry_counts()
+        times = getattr(self, "_cancel_request_times", None)
+        if times is None:
+            times = self._cancel_request_times = {}
+        retry_count = counts.get(order_id, 0)
+        if retry_count >= int(getattr(self, "_cancel_max_retries", 5)):
+            return
+        backoff = float(getattr(self, "_cancel_min_interval", 10.0)) * (retry_count + 1)
+        if order_id in times and now - float(times[order_id]) < backoff:
+            return
+        self._strategy.cancel(
+            connector_name=self.config.connector_name,
+            trading_pair=self.config.trading_pair,
+            order_id=order_id,
+        )
+        self._adaptive_buy_cancel_requested_ids.add(order_id)
+        times[order_id] = now
+        counts[order_id] = retry_count + 1
+        self._emit_decision_telemetry(
+            "BUY_ORDER_CANCEL_REQUESTED",
+            reason_code="ADAPTIVE_BUY_RECHECK_BLOCK",
+            order_id=order_id,
+            order_state="CANCEL_REQUESTED",
+        )
+
+    def _review_adaptive_open_buys(self) -> None:
+        if not self._adaptive_buy_gate_enabled():
+            return
+        custom = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
+        interval = max(1.0, float(custom.get("adaptive_buy_open_recheck_seconds", 30)))
+        now = self._adaptive_buy_clock()
+        for level in self.levels_by_state.get(GridLevelStates.OPEN_ORDER_PLACED, []):
+            tracked = level.active_open_order
+            if tracked is None:
+                continue
+            buy_number = int(self._adaptive_buy_order_numbers.get(str(tracked.order_id), 0))
+            if buy_number < self._adaptive_buy_start_number():
+                continue
+            if tracked.order is not None and bool(getattr(tracked.order, "is_filled", False)):
+                continue
+            last = float(self._adaptive_open_review_times.get(str(tracked.order_id), 0.0))
+            if now - last < interval:
+                continue
+            self._adaptive_open_review_times[str(tracked.order_id)] = now
+            decision = self._evaluate_adaptive_buy(level, buy_number)
+            self._adaptive_buy_authorization = None
+            if decision == "BLOCK":
+                self._cancel_adaptive_open_buy(tracked)
 
     @staticmethod
     def _safe_float(value):
@@ -523,6 +845,7 @@ class GridExecutor(ExecutorBase):
         reason_code: Optional[str] = None,
         order_id: Optional[str] = None,
         order_state: Optional[str] = None,
+        details: Optional[dict] = None,
     ) -> None:
         self._ensure_buy_cap_state()
         writer = self._decision_telemetry
@@ -575,6 +898,7 @@ class GridExecutor(ExecutorBase):
                 trend_score=self._safe_float(custom_info.get("entry_trend_score")),
                 regime=regime,
                 regime_status=regime_status,
+                details_json=json.dumps(details, sort_keys=True, default=str) if details is not None else None,
             ))
         except Exception as exc:
             self.logger().debug("Decision telemetry emit failed (trading unaffected): %s", exc)
@@ -2077,6 +2401,8 @@ class GridExecutor(ExecutorBase):
         self.update_grid_levels()
         await self._maybe_refresh_close_quote()
         self.update_metrics()
+        if self.status == RunnableStatus.RUNNING:
+            self._review_adaptive_open_buys()
         # FASE 1C: runs every tick regardless of status (RUNNING/SHUTTING_DOWN/
         # CLOSING) so post-fill monitoring (from post_fill_sampling_start_fill
         # onward) continues through the unwind process.
@@ -2910,6 +3236,20 @@ class GridExecutor(ExecutorBase):
         :param level: The level to adjust and place the open order.
         :return: None
         """
+        custom_info = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
+        candidate_buy_number = 0
+        if custom_info.get("adaptive_buy_enabled") is True:
+            self._ensure_buy_cap_state()
+            candidate_buy_number = len(self._executed_open_order_ids) + 1
+        if custom_info.get("adaptive_buy_enabled") is True and not self._consume_adaptive_buy_authorization(
+            level, candidate_buy_number
+        ):
+            self.logger().warning(
+                "[ADAPTIVE_BUY_GATE] executor=%s pair=%s level=%s buy=%s decision=BLOCK "
+                "reason=ADAPTIVE_BUY_AUTHORIZATION_MISSING",
+                self.config.id, self.config.trading_pair, level.id, candidate_buy_number,
+            )
+            return
         # Check before candidate construction, which itself requires a usable book.
         if not self._buy_book_ready(level):
             return
@@ -3011,6 +3351,8 @@ class GridExecutor(ExecutorBase):
                 submission_sequences[order_id] = (
                     submission_sequence
                 )
+                if custom_info.get("adaptive_buy_enabled") is True:
+                    self._adaptive_buy_order_numbers[str(order_id)] = candidate_buy_number
                 self._ensure_pending_open_order_prices()[order_id] = (level.id, order_candidate.price)
                 self.max_open_creation_timestamp = self._strategy.current_timestamp
                 self.logger().debug(f"Executor ID: {self.config.id} - Placing open order {order_id}")
@@ -4057,6 +4399,24 @@ class GridExecutor(ExecutorBase):
         batch_limit = self.config.max_orders_per_batch or remaining_slots
         allowed_count = min(batch_limit, remaining_slots)
         selected = sorted_levels_by_proximity[:allowed_count]
+
+        if self._adaptive_buy_gate_enabled():
+            if selected and (executed_count == 0 or reserved_count > 0):
+                if reserved_count > 0 or self._adaptive_buy_has_unresolved_open_order():
+                    return []
+                selected = sorted_levels_by_proximity[:1]
+            if selected and executed_count + 1 >= self._adaptive_buy_start_number():
+                if self._adaptive_buy_has_unresolved_open_order():
+                    return []
+                candidate = selected[0]
+                if self._adaptive_buy_candidate_blocked(candidate, executed_count + 1):
+                    return []
+                if self._evaluate_adaptive_buy(candidate, executed_count + 1) != "ALLOW":
+                    return []
+                selected = [candidate]
+            elif selected:
+                selected = [selected[0]]
+
         if selected:
             self._decision_last_block_signature = None
             self._emit_decision_telemetry("BUY_DECISION_ALLOW", reason_code="BUY_CAP_CAPACITY_AVAILABLE")
@@ -5112,8 +5472,29 @@ class GridExecutor(ExecutorBase):
                 if key.startswith("entry_"):
                     del initial_info[key]
             initial_info.update(copy.deepcopy(entry_fields))
+            initial_info["adaptive_buy_gate_states"] = copy.deepcopy(
+                getattr(self, "_adaptive_buy_gate_states", {})
+            )
+            initial_info["adaptive_buy_order_numbers"] = dict(
+                getattr(self, "_adaptive_buy_order_numbers", {})
+            )
+            initial_info["adaptive_buy_fill_timestamps"] = dict(
+                getattr(self, "_adaptive_buy_fill_timestamps", {})
+            )
+            initial_info["adaptive_buy_cancel_requested_ids"] = sorted(
+                getattr(self, "_adaptive_buy_cancel_requested_ids", set())
+            )
+            initial_info["executed_open_order_ids"] = sorted(self._executed_open_order_ids)
+            initial_info["retired_open_order_ids"] = sorted(self._retired_open_order_ids)
+            initial_info["open_order_submission_sequence"] = dict(self._open_order_submission_sequence)
         reliable_bid = self._reliable_bid_for_controller()
         self._ensure_regime_state()
+        adaptive_buy_states = copy.deepcopy(
+            getattr(self, "_adaptive_buy_gate_states", {})
+        )
+        adaptive_buy_order_numbers = dict(
+            getattr(self, "_adaptive_buy_order_numbers", {})
+        )
 
         return {
             **entry_fields,
@@ -5171,6 +5552,14 @@ class GridExecutor(ExecutorBase):
             "retired_open_order_ids": sorted(self._retired_open_order_ids),
             "open_order_submission_sequence": dict(
                 self._open_order_submission_sequence
+            ),
+            "adaptive_buy_gate_states": adaptive_buy_states,
+            "adaptive_buy_order_numbers": adaptive_buy_order_numbers,
+            "adaptive_buy_fill_timestamps": dict(
+                getattr(self, "_adaptive_buy_fill_timestamps", {})
+            ),
+            "adaptive_buy_cancel_requested_ids": sorted(
+                getattr(self, "_adaptive_buy_cancel_requested_ids", set())
             ),
             "configured_buy_cap": self._configured_open_order_cap(),
             "buy_cap_config_version": initial_info.get("buy_cap_config_version"),
@@ -5429,6 +5818,10 @@ class GridExecutor(ExecutorBase):
 
         if event.trade_type == self.config.side and valid_fill:
             self._record_late_retired_open_fill(event)
+            order_id = str(event.order_id)
+            self._adaptive_buy_fill_timestamps.setdefault(
+                order_id, float(event.timestamp)
+            )
             was_new = event.order_id not in self._executed_open_order_ids
             self._executed_open_order_ids.add(event.order_id)
             self._emit_decision_telemetry(
@@ -5902,7 +6295,15 @@ class GridExecutor(ExecutorBase):
         order_id = event.order_id
         self._ensure_pending_open_order_prices().pop(order_id, None)
         self._cancel_exhausted_orders().discard(order_id)
-        if order_id in self._buy_cap_cancel_requested_ids:
+        if order_id in self._adaptive_buy_cancel_requested_ids:
+            self._adaptive_buy_cancel_requested_ids.discard(order_id)
+            self._emit_decision_telemetry(
+                "BUY_ORDER_CANCEL_CONFIRMED",
+                reason_code="ADAPTIVE_BUY_RECHECK_BLOCK",
+                order_id=order_id,
+                order_state="CANCELED",
+            )
+        elif order_id in self._buy_cap_cancel_requested_ids:
             self._buy_cap_cancel_requested_ids.discard(order_id)
             self._emit_decision_telemetry(
                 "BUY_ORDER_CANCEL_CONFIRMED",
@@ -6543,7 +6944,15 @@ class GridExecutor(ExecutorBase):
                 f"(attempt {self._aggressive_close_attempts}/"
                 f"{int(self._close_price_setting('max_aggressive_close_attempts', '6'))})"
             )
-        if order_id in self._buy_cap_cancel_requested_ids:
+        if order_id in self._adaptive_buy_cancel_requested_ids:
+            self._adaptive_buy_cancel_requested_ids.discard(order_id)
+            self._emit_decision_telemetry(
+                "BUY_ORDER_CANCEL_FAILED",
+                reason_code="ADAPTIVE_BUY_RECHECK_BLOCK",
+                order_id=order_id,
+                order_state="CANCEL_FAILED",
+            )
+        elif order_id in self._buy_cap_cancel_requested_ids:
             self._buy_cap_cancel_requested_ids.discard(order_id)
             self._emit_decision_telemetry(
                 "BUY_ORDER_CANCEL_FAILED",
