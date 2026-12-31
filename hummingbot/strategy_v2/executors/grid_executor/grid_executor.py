@@ -143,6 +143,7 @@ class GridExecutor(ExecutorBase):
         self._cancelled_open_fill_cost_by_order: Dict[str, Decimal] = {}
         self._retired_open_orders: Dict[str, TrackedOrder] = {}
         self._retired_open_order_ids: set = set()
+        self._retired_close_orders: Dict[str, TrackedOrder] = {}
         self._late_open_fill_keys: set = set()
         self._late_open_fill_ids_by_fingerprint: Dict[str, set] = {}
         self._held_residual_cost_quote = Decimal("0")
@@ -486,6 +487,8 @@ class GridExecutor(ExecutorBase):
             self._cancelled_open_fill_cost_by_order = {}
         if "_retired_open_orders" not in self.__dict__:
             self._retired_open_orders = {}
+        if "_retired_close_orders" not in self.__dict__:
+            self._retired_close_orders = {}
         if "_retired_open_order_ids" not in self.__dict__:
             initial = custom_info.get("retired_open_order_ids", [])
             self._retired_open_order_ids = {
@@ -1629,7 +1632,20 @@ class GridExecutor(ExecutorBase):
         #   1. Time elapsed AND
         #   2. Unrealized loss > threshold (avoid stopping break-even/winning positions)
         #   EXCEPTION: If grid is stalled (has inventory but 0 working orders), always trigger
-        if no_progress_timeout > 0 and since_last_progress >= no_progress_timeout:
+        hard_cap_due = max_hold_time > 0 and age_sec >= max_hold_time
+        no_progress_due = no_progress_timeout > 0 and since_last_progress >= no_progress_timeout
+        if no_progress_due or hard_cap_due:
+            # Let control_task handle protective barriers on the same tick.
+            # A graceful timeout must not preempt a stop or a limit-price exit.
+            stop_loss_condition = getattr(self, "stop_loss_condition", None)
+            limit_price_condition = getattr(self, "limit_price_condition", None)
+            protective_barrier = (
+                bool(stop_loss_condition and stop_loss_condition())
+                or bool(limit_price_condition and limit_price_condition())
+            )
+            if protective_barrier:
+                return False
+        if no_progress_due and not hard_cap_due:
             # Get PnL-aware thresholds from config
             timeout_min_loss_pct = custom_info.get('no_progress_min_loss_pct', 1.5)  # Default -1.5%
             timeout_atr_multiplier = custom_info.get('no_progress_atr_multiplier', 0.0)  # Default 0 = disabled
@@ -1784,7 +1800,7 @@ class GridExecutor(ExecutorBase):
                     self._last_no_progress_log = now
 
         # Check 3: Hard cap (max hold time)
-        if max_hold_time > 0 and age_sec >= max_hold_time:
+        if hard_cap_due:
             self.logger().warning(
                 f"⏰ HARD_CAP_TIME_LIMIT triggered: {self.config.trading_pair} | "
                 f"age={age_sec / 60:.1f}m >= {max_hold_time / 60:.1f}m | "
@@ -1871,16 +1887,21 @@ class GridExecutor(ExecutorBase):
                             f"(grace period: {close_grace_sec}s) | "
                             f"Cancelling maker order + forcing aggressive close for {self.config.trading_pair}"
                         )
-                        # Cancel stuck order
-                        self._strategy.cancel(
-                            connector_name=self.config.connector_name,
-                            trading_pair=self.config.trading_pair,
-                            order_id=self._close_order_id
+                        cancel_preserving_exit = getattr(
+                            self, "_cancel_open_orders_preserving_exit", None
                         )
-                        # Reset close tracking to allow aggressive close
-                        self._closing_in_progress = False
-                        self._close_order_id = None
-                        # Set flag to force market order on next close attempt
+                        if callable(cancel_preserving_exit):
+                            if not cancel_preserving_exit("BOUNDED_CLOSE_TIMEOUT"):
+                                return True
+                        else:
+                            self._strategy.cancel(
+                                connector_name=self.config.connector_name,
+                                trading_pair=self.config.trading_pair,
+                                order_id=self._close_order_id,
+                            )
+                        # Keep close ownership until a terminal cancel/fill event.
+                        # Set the escalation flag, but let reconciliation clear
+                        # _close_order_id before an aggressive replacement.
                         self._force_aggressive_close = True
                         return True
                 elif in_flight_order is None:
@@ -2198,6 +2219,14 @@ class GridExecutor(ExecutorBase):
                 self._unwind_phase = "AGGRESSIVE"
                 self._closing_in_progress = True  # Keep guard active during async order setup
 
+                # A graceful SELL remains the owned close until cancellation is
+                # terminal and any partial fill has been reconciled.
+                if (
+                    getattr(self, "_close_order", None) is not None
+                    or getattr(self, "_close_order_id", None)
+                ):
+                    return
+
                 # Place aggressive close order (market or IOC)
                 await self._place_aggressive_close_orders(remaining_inventory)
 
@@ -2214,9 +2243,8 @@ class GridExecutor(ExecutorBase):
             except Exception as e:
                 self.logger().warning(f"Could not cancel graceful order {order_id}: {e}")
 
-        self._graceful_close_orders.clear()
-        self._closing_in_progress = False
-        self._close_order_id = None
+        # Terminal cancel/fill handling clears _close_order and _close_order_id.
+        # Until then the graceful SELL remains owned and prevents replacement.
 
     def _cancel_remaining_grid_close_orders(self) -> None:
         """Cancel any remaining grid-level close (sell) orders to free locked base tokens.
@@ -2252,6 +2280,15 @@ class GridExecutor(ExecutorBase):
         the balance to unlock (up to ~5 s) before placing the market order.
         """
         if inventory <= Decimal("0"):
+            return
+        if (
+            getattr(self, "_close_order", None) is not None
+            or getattr(self, "_close_order_id", None)
+        ):
+            self.logger().debug(
+                f"⏳ Aggressive close wait: {self.config.trading_pair} "
+                "| executor-level graceful SELL awaits terminal evidence"
+            )
             return
         if not self._grid_orders_terminal():
             self.logger().debug(
@@ -3838,13 +3875,10 @@ class GridExecutor(ExecutorBase):
         return required
 
     def _is_fee_guarded_close_type(self, close_type: Optional[CloseType]) -> bool:
-        # US4: HARD_CAP_TIME_LIMIT is intentionally excluded — an absolute position
-        # hold limit must always close regardless of fee-aware break-even status.
-        # Keeping a position open past the hard cap trades a known fee loss for an
-        # unknown (and potentially larger) market loss.
+        # NO_PROGRESS_TIMEOUT and HARD_CAP_TIME_LIMIT are safety exits.
+        # Break-even must not prevent either the trigger or a later close attempt.
         return close_type in {
             CloseType.TIME_LIMIT,
-            CloseType.NO_PROGRESS_TIMEOUT,
             CloseType.TRAILING_STOP,
             CloseType.EARLY_STOP,
             CloseType.SWITCH,
@@ -3938,6 +3972,14 @@ class GridExecutor(ExecutorBase):
         close_type to prevent log spam (observed 68 000+ events in a single run).
         """
         if not self._is_fee_guarded_close_type(close_type):
+            if close_type == CloseType.NO_PROGRESS_TIMEOUT and not getattr(
+                self, "_no_progress_fee_bypass_logged", False
+            ):
+                self.logger().info(
+                    "FEE_AWARE_EXIT_BYPASSED executor=%s pair=%s reason=NO_PROGRESS_TIMEOUT stage=%s",
+                    self.config.id, self.config.trading_pair, stage,
+                )
+                self._no_progress_fee_bypass_logged = True
             return True
 
         # US2: Time-based bypass — after the configured hold limit the fee guard
@@ -6020,6 +6062,9 @@ class GridExecutor(ExecutorBase):
             retired = self._retired_open_orders.get(order_id)
             if retired is not None:
                 retired.order = in_flight_order
+            retired_close = self._retired_close_orders.get(order_id)
+            if retired_close is not None:
+                retired_close.order = in_flight_order
             self._ensure_pending_open_order_prices().pop(order_id, None)
 
     def process_order_created_event(self, _, market, event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
@@ -6072,6 +6117,9 @@ class GridExecutor(ExecutorBase):
                 self._buy_cap_reached_emitted = True
                 self._emit_decision_telemetry("BUY_CAP_REACHED", reason_code="DISTINCT_EXECUTED_ORDER_CAP")
 
+        if event.trade_type == self.close_order_side and valid_fill:
+            self._record_late_retired_close_fill(event)
+
         if valid_fill:
             self._record_regime_fill(event)
 
@@ -6081,6 +6129,7 @@ class GridExecutor(ExecutorBase):
         tracked orders and update the state
         """
         self._ensure_buy_cap_state()
+        self._graceful_close_orders.discard(event.order_id)
         self.update_tracked_orders_with_order_id(event.order_id)
         self._record_retired_open_fill(event.order_id)
 
@@ -6556,6 +6605,7 @@ class GridExecutor(ExecutorBase):
             self._cancel_request_times.pop(order_id, None)
             self._cancel_retry_count.pop(order_id, None)
 
+        self._graceful_close_orders.discard(order_id)
         self.update_grid_levels()
         levels_open_order_placed = [level for level in self.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED]]
         levels_close_order_placed = [level for level in self.levels_by_state[GridLevelStates.CLOSE_ORDER_PLACED]]
@@ -6578,6 +6628,7 @@ class GridExecutor(ExecutorBase):
                 self.max_close_creation_timestamp = 0
                 level.reset_close_order()
         if self._close_order and event.order_id == self._close_order.order_id:
+            self._retired_close_orders[event.order_id] = self._close_order
             self._archive_partial_fill(self._close_order)
             self._record_executor_close_fill(self._close_order)
             self._canceled_orders.append(self._close_order.order_id)
@@ -7135,6 +7186,104 @@ class GridExecutor(ExecutorBase):
         if trade_id:
             keys.add(f"{order_id}:trade:{trade_id}")
         return keys
+
+    def _record_late_retired_close_fill(self, event: OrderFilledEvent) -> bool:
+        """Retain a late partial fill from a terminal executor-level SELL."""
+        order_id = str(event.order_id)
+        retired = self._retired_close_orders.get(order_id)
+        if retired is None:
+            return False
+        if self._recovered_snapshot_covers_event(event):
+            self._remember_event_identity(event)
+            return False
+
+        fill_key, _fingerprint = self._claim_event_fill(event)
+        if fill_key is None:
+            return False
+
+        amount = Decimal(str(event.amount))
+        price = Decimal(str(event.price))
+        base_asset, quote_asset = self.config.trading_pair.split("-")
+        fee = getattr(event, "trade_fee", None)
+        base_fee = Decimal("0")
+        quote_fee = Decimal("0")
+        flat_fee_payload = []
+        for flat_fee in getattr(fee, "flat_fees", ()) or ():
+            fee_amount = Decimal(str(flat_fee.amount))
+            flat_fee_payload.append({
+                "token": flat_fee.token,
+                "amount": str(fee_amount),
+            })
+            if flat_fee.token == base_asset:
+                base_fee += fee_amount
+            elif flat_fee.token == quote_asset:
+                quote_fee += fee_amount
+        percent = Decimal(str(getattr(fee, "percent", 0) or 0))
+        if percent > 0:
+            percent_token = getattr(fee, "percent_token", None)
+            if percent_token == base_asset:
+                base_fee += amount * percent
+            elif percent_token in (None, "", quote_asset):
+                quote_fee += amount * price * percent
+        gross_quote = amount * price
+
+        existing = next(
+            (
+                payload
+                for payload in self._filled_orders
+                if (
+                    isinstance(payload, dict)
+                    and str(payload.get("client_order_id") or "") == order_id
+                )
+            ),
+            None,
+        )
+        if existing is None:
+            existing = {
+                "client_order_id": order_id,
+                "trading_pair": self.config.trading_pair,
+                "trade_type": self.close_order_side.name,
+                "executed_amount_base": "0",
+                "executed_amount_quote": "0",
+                "cumulative_fee_paid_base": "0",
+                "cumulative_fee_paid_quote": "0",
+                "order_fills": {},
+            }
+            self._filled_orders.append(existing)
+        existing["executed_amount_base"] = str(
+            Decimal(str(existing.get("executed_amount_base", 0))) + amount
+        )
+        existing["executed_amount_quote"] = str(
+            Decimal(str(existing.get("executed_amount_quote", 0))) + gross_quote
+        )
+        existing["cumulative_fee_paid_base"] = str(
+            Decimal(str(existing.get("cumulative_fee_paid_base", 0))) + base_fee
+        )
+        existing["cumulative_fee_paid_quote"] = str(
+            Decimal(str(existing.get("cumulative_fee_paid_quote", 0)))
+            + quote_fee + base_fee * price
+        )
+        existing.setdefault("order_fills", {})[fill_key] = {
+            "fill_timestamp": self._normalized_fill_timestamp(event.timestamp),
+            "fill_price": str(price),
+            "fill_base_amount": str(amount),
+            "fill_quote_amount": str(gross_quote),
+            "fee": {
+                "fee_type": "DeductedFromReturns",
+                "percent": str(percent),
+                "percent_token": getattr(fee, "percent_token", None),
+                "flat_fees": flat_fee_payload,
+            },
+            "trade_id": str(getattr(event, "exchange_trade_id", "") or ""),
+            "missing_trade_id_seen": not bool(
+                getattr(event, "exchange_trade_id", "")
+            ),
+        }
+        self._executor_close_sold_base_by_order[order_id] = (
+            self._executor_close_sold_base_by_order.get(order_id, Decimal("0"))
+            + amount
+        )
+        return True
 
     def _record_executor_close_fill(self, tracked_order) -> Decimal:
         """Retain completed/cancelled executor-level SELL quantity for replacement sizing."""

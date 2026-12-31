@@ -12,16 +12,17 @@ US7  — _warn_blacklist_profile_overlap() logs when a coin is in both blacklist
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from test.logger_mixin_for_test import LoggerMixinForTest
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.multi_coin_grid_controllers.multi_coin_grid_config import MultiCoinGridConfig
 from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
-from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
+from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig, GridLevelStates
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import TripleBarrierConfig
+from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType
 
 # ---------------------------------------------------------------------------
@@ -694,6 +695,202 @@ class TestSafetyExitFeeAwareBypass(IsolatedAsyncioWrapperTestCase, LoggerMixinFo
             CloseType.NO_PROGRESS_TIMEOUT, current_price=self._PRICE_BELOW
         )
         self.assertTrue(result, "NO_PROGRESS_TIMEOUT must bypass fee guard (safety exit)")
+
+    def _prepare_timeout(self, elapsed, pnl="-0.01", working=True):
+        executor = self.executor
+        executor._status = RunnableStatus.RUNNING
+        executor.config.custom_info.update(
+            no_progress_min_loss_pct=0.5,
+            no_progress_max_extension_sec=600,
+        )
+        executor._start_timestamp = executor._strategy.current_timestamp - elapsed
+        executor._last_fill_timestamp = executor._start_timestamp
+        executor._last_progress_timestamp = executor._start_timestamp
+        executor.position_pnl_pct = Decimal(pnl)
+        executor.mid_price = Decimal("110") * (1 + executor.position_pnl_pct)
+        executor.update_position_metrics = MagicMock()
+        executor.get_net_pnl_pct = MagicMock(return_value=executor.position_pnl_pct)
+        if working:
+            level = MagicMock()
+            level.active_open_order.order_id = "working-buy"
+            level.active_open_order.order.is_pending_cancel_confirmation = False
+            executor.levels_by_state[GridLevelStates.OPEN_ORDER_PLACED] = [level]
+        return executor
+
+    def test_adverse_timeout_cancels_once_below_break_even(self):
+        executor = self._prepare_timeout(2700)
+        self.assertTrue(executor._check_timeout_triggers())
+        self.assertEqual(executor.close_type, CloseType.NO_PROGRESS_TIMEOUT)
+        self.assertEqual(executor.status, RunnableStatus.CLOSING)
+        self.assertFalse(executor._check_timeout_triggers())
+        executor._strategy.cancel.assert_called_once()
+
+    def test_no_progress_timeout_is_connector_neutral(self):
+        markets = (
+            ("bitget", "BTC-USDT"),
+            ("kraken", "BTC-USD"),
+            ("kraken", "BTC-EUR"),
+            ("okx", "BTC-USDC"),
+        )
+        for connector_name, trading_pair in markets:
+            with self.subTest(connector=connector_name, trading_pair=trading_pair):
+                self.executor = _make_executor(
+                    _make_grid_config(fee_aware_timeout_bypass_sec=0)
+                )
+                executor = self._prepare_timeout(2700)
+                connector = executor.connectors[executor.config.connector_name]
+                executor.config.connector_name = connector_name
+                executor.config.trading_pair = trading_pair
+                executor.connectors = {connector_name: connector}
+                executor._strategy.connectors = executor.connectors
+                self.assertTrue(executor._check_timeout_triggers())
+                self.assertEqual(
+                    executor.close_type, CloseType.NO_PROGRESS_TIMEOUT
+                )
+                executor._strategy.cancel.assert_called_once()
+
+    def test_max_extension_below_break_even_respects_deadline(self):
+        executor = self._prepare_timeout(3299, pnl="-0.001")
+        self.assertFalse(executor._check_timeout_triggers())
+        executor._last_progress_timestamp -= 1
+        self.assertTrue(executor._check_timeout_triggers())
+        self.assertEqual(executor.close_type, CloseType.NO_PROGRESS_TIMEOUT)
+
+    def test_stalled_timeout_allows_graceful_sell_below_break_even(self):
+        executor = self._prepare_timeout(2700, working=False)
+        self.assertTrue(executor._check_timeout_triggers())
+        self.assertTrue(executor._grid_orders_terminal())
+        connector = executor.connectors[executor.config.connector_name]
+        connector.quantize_order_price.return_value = executor.mid_price
+        connector.quantize_order_amount.return_value = Decimal("1")
+        with patch.object(executor, "_close_price_unreliable", return_value=False), \
+                patch.object(executor, "get_price", return_value=executor.mid_price), \
+                patch.object(executor, "place_order", return_value="close-1") as place:
+            executor._place_graceful_close_orders(executor.position_size_base)
+        place.assert_called_once()
+        self.assertEqual(place.call_args.kwargs["side"], TradeType.SELL)
+        self.assertEqual(executor.status, RunnableStatus.CLOSING)
+        self.assertEqual(executor.close_type, CloseType.NO_PROGRESS_TIMEOUT)
+
+    def test_simultaneous_stop_loss_keeps_triple_barrier_priority(self):
+        executor = self._prepare_timeout(2700, pnl="-0.02")
+        self.assertFalse(executor._check_timeout_triggers())
+        self.assertTrue(executor.control_triple_barrier())
+        self.assertEqual(executor.close_type, CloseType.STOP_LOSS)
+
+    def test_no_progress_respects_atr_before_extension_deadline(self):
+        executor = self._prepare_timeout(2700)
+        executor.config.custom_info.update(atr_pct=1.0, no_progress_atr_multiplier=1.5)
+        self.assertFalse(executor._check_timeout_triggers())
+        executor._strategy.cancel.assert_not_called()
+
+    def test_no_progress_yields_to_limit_price(self):
+        executor = self._prepare_timeout(2700)
+        executor.mid_price = executor.config.limit_price
+        self.assertFalse(executor._check_timeout_triggers())
+        self.assertTrue(executor.limit_price_condition())
+        executor._strategy.cancel.assert_not_called()
+
+    def test_hard_cap_wins_over_simultaneous_no_progress(self):
+        executor = self._prepare_timeout(5400)
+        self.assertTrue(executor._check_timeout_triggers())
+        self.assertEqual(executor.close_type, CloseType.HARD_CAP_TIME_LIMIT)
+
+    def test_hard_cap_yields_to_simultaneous_stop_loss_with_recent_progress(self):
+        executor = self._prepare_timeout(5400, pnl="-0.02")
+        executor._last_progress_timestamp = executor._strategy.current_timestamp
+        self.assertFalse(executor._check_timeout_triggers())
+        self.assertTrue(executor.control_triple_barrier())
+        self.assertEqual(executor.close_type, CloseType.STOP_LOSS)
+
+    def test_hard_cap_yields_to_limit_price_with_recent_progress(self):
+        executor = self._prepare_timeout(5400, pnl="-0.001")
+        executor.config.keep_position = True
+        executor._last_progress_timestamp = executor._strategy.current_timestamp
+        executor.mid_price = executor.config.limit_price
+        self.assertFalse(executor._check_timeout_triggers())
+        self.assertTrue(executor.control_triple_barrier())
+        self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
+
+    def test_late_partial_sell_after_cancel_updates_remaining_close_amount_once(self):
+        executor = self._prepare_timeout(2700)
+        close = MagicMock(order_id="graceful-close-1")
+        close.order = MagicMock(
+            client_order_id="graceful-close-1",
+            executed_amount_base=Decimal("0"),
+            executed_amount_quote=Decimal("0"),
+        )
+        close.order.to_json.return_value = {
+            "client_order_id": "graceful-close-1",
+            "trade_type": "SELL",
+            "executed_amount_base": "0",
+            "executed_amount_quote": "0",
+            "order_fills": {},
+        }
+        executor._close_order = close
+        executor._close_order_id = close.order_id
+        executor.update_grid_levels = MagicMock()
+        executor.update_tracked_orders_with_order_id = MagicMock()
+
+        executor.process_order_canceled_event(
+            None, None, MagicMock(order_id="graceful-close-1")
+        )
+        event = MagicMock(
+            timestamp=executor._strategy.current_timestamp,
+            order_id="graceful-close-1",
+            trading_pair="ETH-USDT",
+            trade_type=TradeType.SELL,
+            price=Decimal("100"),
+            amount=Decimal("0.25"),
+            exchange_trade_id="late-sell-1",
+            trade_fee=None,
+        )
+
+        executor.process_order_filled_event(None, None, event)
+        executor.process_order_filled_event(None, None, event)
+
+        self.assertEqual(
+            executor._executor_close_sold_base_by_order["graceful-close-1"],
+            Decimal("0.25"),
+        )
+        sell_payload = next(
+            payload for payload in executor._filled_orders
+            if payload.get("client_order_id") == "graceful-close-1"
+        )
+        self.assertEqual(
+            Decimal(sell_payload["executed_amount_base"]), Decimal("0.25")
+        )
+        self.assertEqual(
+            Decimal(sell_payload["executed_amount_quote"]), Decimal("25")
+        )
+
+    async def test_aggressive_close_waits_for_graceful_order_terminal_state(self):
+        executor = self._prepare_timeout(2700)
+        executor._unwind_phase = "GRACEFUL"
+        executor._unwind_started_ts = executor._strategy.current_timestamp - 121
+        executor._unwind_close_reason = CloseType.NO_PROGRESS_TIMEOUT
+        executor._status = RunnableStatus.CLOSING
+        executor._timeout_close_triggered = True
+        executor._close_order_id = "graceful-close-1"
+        executor._close_order = MagicMock(order_id="graceful-close-1")
+        executor._close_order.order = MagicMock()
+        executor._graceful_close_orders.add("graceful-close-1")
+        executor.position_size_base = Decimal("1")
+        executor.update_position_metrics = MagicMock()
+        executor._grid_orders_terminal = MagicMock(return_value=True)
+        executor._place_aggressive_close_orders = AsyncMock()
+
+        await executor._check_unwind_phase_transition()
+
+        executor._strategy.cancel.assert_called_once_with(
+            connector_name="binance",
+            trading_pair="ETH-USDT",
+            order_id="graceful-close-1",
+        )
+        self.assertEqual(executor._unwind_phase, "AGGRESSIVE")
+        self.assertEqual(executor._close_order_id, "graceful-close-1")
+        self.assertIn("graceful-close-1", executor._graceful_close_orders)
+        executor._place_aggressive_close_orders.assert_not_awaited()
 
     def test_no_progress_timeout_logs_bypassed(self):
         """FEE_AWARE_EXIT_BYPASSED is emitted when NO_PROGRESS_TIMEOUT bypasses the guard."""

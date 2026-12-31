@@ -297,11 +297,12 @@ class TestStoryA1TimeoutLifecycle(unittest.TestCase):
         # Trigger bounded close check
         result = self.executor._check_bounded_close_escalation()
 
-        # Verify: Escalation triggered
+        # Verify: Escalation is requested, but the graceful SELL remains owned
+        # until terminal cancel/fill evidence prevents a duplicate replacement.
         self.assertTrue(result, "Bounded close should escalate after grace period")
         self.assertTrue(self.executor._force_aggressive_close)
-        self.assertFalse(self.executor._closing_in_progress)
-        self.assertIsNone(self.executor._close_order_id)
+        self.assertTrue(self.executor._closing_in_progress)
+        self.assertEqual(self.executor._close_order_id, order_id)
 
     def test_bounded_close_does_not_escalate_if_filled(self):
         """Test: Bounded close does NOT escalate if order filled"""
