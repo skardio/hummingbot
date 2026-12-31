@@ -58,6 +58,8 @@ class FakeExchange:
         connector._order_tracker.fetch_order.side_effect = lambda client_order_id: self.confirmed.get(client_order_id)
         connector.get_available_balance = MagicMock(side_effect=lambda asset: self.available())
         connector.get_balance = MagicMock(side_effect=lambda asset: self.held)
+        connector.quantize_order_amount.side_effect = lambda pair, amount: amount
+        connector.quantize_order_price.side_effect = lambda pair, price: price
         connector._update_balances = AsyncMock()
         strategy.sell.side_effect = self._sell
         strategy.buy.side_effect = AssertionError("no BUY expected in these tests")

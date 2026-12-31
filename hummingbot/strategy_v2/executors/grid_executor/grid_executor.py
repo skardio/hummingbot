@@ -3408,6 +3408,59 @@ class GridExecutor(ExecutorBase):
             if order_amount is None:
                 # Wait for next loop (or manual action) before attempting again
                 return
+            order_amount = self._current_aggressive_close_inventory(order_amount)
+            if order_amount <= Decimal("0"):
+                return
+            try:
+                order_amount = self.connectors[
+                    self.config.connector_name
+                ].quantize_order_amount(
+                    self.config.trading_pair, order_amount
+                )
+            except Exception as exc:
+                self.logger().warning(
+                    "[CLOSE_QUANTIZATION_DEFERRED] pair=%s amount=%s detail=%s",
+                    self.config.trading_pair,
+                    order_amount,
+                    exc,
+                )
+                return
+            minimum_notional = max(
+                Decimal(str(getattr(
+                    self.trading_rules, "min_notional_size", Decimal("0")
+                ) or 0)),
+                Decimal(str(getattr(
+                    self.trading_rules, "min_order_value", Decimal("0")
+                ) or 0)),
+            )
+            if (
+                order_amount <= Decimal("0")
+                or order_amount < minimum_order_size
+                or (
+                    close_price is not None
+                    and hasattr(close_price, "is_nan")
+                    and not close_price.is_nan()
+                    and close_price > Decimal("0")
+                    and order_amount * close_price < minimum_notional
+                )
+            ):
+                self._residual_dust_base = max(
+                    getattr(self, "_residual_dust_base", Decimal("0")),
+                    max(Decimal("0"), self.position_size_base),
+                )
+                self._status = RunnableStatus.TERMINATED
+                self._closing_in_progress = False
+                self.logger().warning(
+                    "[CLOSE_AMOUNT_BELOW_MINIMUM] pair=%s amount=%s min_size=%s "
+                    "min_notional=%s price=%s residual_dust=%s; terminal",
+                    self.config.trading_pair,
+                    order_amount,
+                    minimum_order_size,
+                    minimum_notional,
+                    close_price,
+                    self._residual_dust_base,
+                )
+                return
 
             # CRITICAL FIX: After 5 failed close attempts, force MARKET order
             # This prevents infinite LIMIT order retries when price moves away or network issues

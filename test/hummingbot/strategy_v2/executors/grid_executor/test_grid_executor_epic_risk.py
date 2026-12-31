@@ -1157,6 +1157,139 @@ class TestSafetyExitFeeAwareBypass(IsolatedAsyncioWrapperTestCase, LoggerMixinFo
                         Decimal(expected_amount),
                     )
 
+    async def test_control_close_order_recomputes_owned_inventory_after_await(self):
+        markets = (
+            ("bitget", "BTC-USDT"),
+            ("kraken", "BTC-USD"),
+            ("kraken", "BTC-EUR"),
+            ("okx", "BTC-USDC"),
+        )
+        cases = (
+            (None, False, "0.75"),
+            (Decimal("0.10"), False, "0.65"),
+            (Decimal("0.10"), True, "0.65"),
+            (Decimal("0.75"), False, None),
+        )
+        for connector_name, trading_pair in markets:
+            for late_amount, duplicate, expected_amount in cases:
+                with self.subTest(
+                    connector=connector_name,
+                    trading_pair=trading_pair,
+                    late_amount=late_amount,
+                    duplicate=duplicate,
+                ):
+                    self.executor = _make_executor(_make_grid_config())
+                    executor = self._prepare_failed_partial_close_for_async_fill()
+                    connector = executor.connectors[
+                        executor.config.connector_name
+                    ]
+                    connector.get_available_balance.return_value = Decimal("0")
+                    connector.get_balance.return_value = Decimal("1.25")
+                    connector.quantize_order_amount.side_effect = (
+                        lambda _pair, amount: amount
+                    )
+                    executor.config.connector_name = connector_name
+                    executor.config.trading_pair = trading_pair
+                    executor.connectors = {connector_name: connector}
+                    executor._strategy.connectors = executor.connectors
+                    executor.mid_price = Decimal("100")
+                    executor.current_close_quote = Decimal("100")
+                    executor.close_type = CloseType.NO_PROGRESS_TIMEOUT
+                    executor._close_order = None
+                    executor._close_order_id = None
+                    executor._status = RunnableStatus.SHUTTING_DOWN
+                    executor.place_close_order_and_cancel_open_orders = MagicMock()
+                    executor._sleep = AsyncMock()
+
+                    async def determine(amount):
+                        connector.get_available_balance.return_value = Decimal("1.25")
+                        if late_amount is not None:
+                            event = self._late_sell_event(
+                                executor, late_amount, "shutdown-late"
+                            )
+                            executor.process_order_filled_event(None, None, event)
+                            if duplicate:
+                                executor.process_order_filled_event(
+                                    None, None, event
+                                )
+                        return amount
+
+                    executor._determine_close_order_amount = AsyncMock(
+                        side_effect=determine
+                    )
+
+                    await executor.control_close_order()
+
+                    if expected_amount is None:
+                        executor.place_close_order_and_cancel_open_orders.assert_not_called()
+                    else:
+                        executor.place_close_order_and_cancel_open_orders.assert_called_once()
+                        self.assertEqual(
+                            executor.place_close_order_and_cancel_open_orders.call_args.kwargs["order_amount"],
+                            Decimal(expected_amount),
+                        )
+
+    async def test_control_close_order_validates_quantized_amount_and_notional(self):
+        cases = (
+            (Decimal("0.64"), Decimal("0.01"), Decimal("1"), Decimal("100"), Decimal("0.64")),
+            (Decimal("0.009"), Decimal("0.01"), Decimal("1"), Decimal("100"), None),
+            (Decimal("0.65"), Decimal("0.01"), Decimal("100"), Decimal("1"), None),
+        )
+        for quantized, min_size, min_notional, price, expected in cases:
+            with self.subTest(
+                quantized=quantized,
+                min_size=min_size,
+                min_notional=min_notional,
+                price=price,
+            ):
+                self.executor = _make_executor(_make_grid_config())
+                executor = self._prepare_failed_partial_close_for_async_fill()
+                connector = executor.connectors[executor.config.connector_name]
+                connector.get_available_balance.return_value = Decimal("1.25")
+                connector.get_balance.return_value = Decimal("1.25")
+                connector.quantize_order_amount.side_effect = (
+                    lambda _pair, _amount: quantized
+                )
+                executor.trading_rules = TradingRule(
+                    trading_pair=executor.config.trading_pair,
+                    min_order_size=min_size,
+                    min_notional_size=min_notional,
+                    min_price_increment=Decimal("0.01"),
+                    min_base_amount_increment=Decimal("0.001"),
+                )
+                executor.mid_price = Decimal(price)
+                executor.current_close_quote = Decimal(price)
+                executor.update_metrics = MagicMock()
+                executor.close_type = CloseType.NO_PROGRESS_TIMEOUT
+                executor._close_order = None
+                executor._close_order_id = None
+                executor._status = RunnableStatus.SHUTTING_DOWN
+                executor.place_close_order_and_cancel_open_orders = MagicMock()
+                executor._determine_close_order_amount = AsyncMock(
+                    return_value=Decimal("0.75")
+                )
+
+                await executor.control_close_order()
+
+                if expected is None:
+                    executor.place_close_order_and_cancel_open_orders.assert_not_called()
+                    if quantized <= Decimal("0") or quantized < min_size or (
+                        quantized * price < min_notional
+                    ):
+                        self.assertEqual(
+                            executor.status, RunnableStatus.TERMINATED
+                        )
+                        self.assertEqual(
+                            executor._residual_dust_base,
+                            executor.position_size_base,
+                        )
+                else:
+                    executor.place_close_order_and_cancel_open_orders.assert_called_once()
+                    self.assertEqual(
+                        executor.place_close_order_and_cancel_open_orders.call_args.kwargs["order_amount"],
+                        expected,
+                    )
+
     async def test_aggressive_close_with_zero_available_balance_places_no_sell(self):
         executor = self._prepare_failed_partial_close_for_async_fill()
         connector = executor.connectors[executor.config.connector_name]
