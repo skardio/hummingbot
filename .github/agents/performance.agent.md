@@ -39,7 +39,7 @@ Gebruik gerealiseerde fills/fees plus netto resterende inventory voor fee-adjust
 
 Leg fasegrenzen vast: BUY-completion, eerste positieve snapshot, volgende BUY, SELL/exit/cutoff. Censureer ontbrekende vervolgtijd; ontbrekende snapshots zijn geen 'geen herstel'. Sampling vanaf eerste completed BUY meet nog niet iedere eerdere deelfill. Toon dekking per fase en absolute herstelduur; maak een aanvullende drawdownklok alleen als die gegevens werkelijk bestaan.
 
-Voor uitsluitend de vaste Bitget-cohort van 27–29 november 2026 kan de bestaande read-only `multi_coin_grid_pro/tools/analyze_bitget_recovery.py` worden hergebruikt. Voor een nieuwe run gelden zijn historische defaults en verplichte referentie-executors niet; gebruik dan Evidence Engine of gerichte executorquery's en bouw geen tweede analyzer als omweg.
+Voor uitsluitend de vaste Bitget-cohort van 27–29 november 2026 kan de bestaande read-only `multi_coin_grid_pro/tools/analyze_bitget_recovery.py` worden hergebruikt. Voor een nieuwe run gelden zijn historische defaults en verplichte referentie-executors niet; gebruik dan Evidence Engine of gerichte executorquery's. Voor spread/volume/risk-bucketcohorts met entrytelemetrie gebruik je de bestaande read-only `multi_coin_grid_pro/tools/analyze_spread_volume_profitability.py`; dit is expliciet een filterobservatie op uitgevoerde executors, geen backtest en geen live-entrymodel.
 
 ## Uitvoer
 
