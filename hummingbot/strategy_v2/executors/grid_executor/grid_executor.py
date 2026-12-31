@@ -507,6 +507,25 @@ class GridExecutor(ExecutorBase):
         value = getattr(getattr(self, "config", None), "max_executed_open_orders", None)
         return value if isinstance(value, int) and not isinstance(value, bool) else None
 
+    def _report_adaptive_buy_cap_error(self, configured_cap: Optional[int]) -> None:
+        signature = ("ADAPTIVE_BUY_CAP_INVALID", configured_cap)
+        if signature == getattr(self, "_decision_last_block_signature", None):
+            return
+        self._decision_last_block_signature = signature
+        self._emit_decision_telemetry(
+            "BUY_DECISION_BLOCK",
+            reason_code="ADAPTIVE_BUY_CAP_INVALID",
+            details={"configured_cap": configured_cap},
+        )
+        self.logger().error(
+            "[ADAPTIVE_BUY_CONFIG_ERROR] executor=%s pair=%s "
+            "reason=ADAPTIVE_BUY_CAP_INVALID configured_cap=%s; "
+            "new BUYs blocked, exits remain active",
+            self.config.id,
+            self.config.trading_pair,
+            configured_cap,
+        )
+
     def _adaptive_buy_gate_enabled(self) -> bool:
         custom = self.config.custom_info if isinstance(self.config.custom_info, dict) else {}
         return custom.get("adaptive_buy_enabled") is True
@@ -570,8 +589,45 @@ class GridExecutor(ExecutorBase):
         if state.get("decision") == "DEFER" and now < float(state.get("next_review_at") or 0):
             return "DEFER"
         first_defer_at = state.get("first_defer_at")
-        if state.get("decision") == "DEFER" and first_defer_at is not None and now - float(first_defer_at) >= max_defer:
-            state.update({"decision": "BLOCK", "reason_code": "ADAPTIVE_BUY_DEFER_EXPIRED"})
+        if (
+            state.get("decision") == "DEFER"
+            and first_defer_at is not None
+            and now - float(first_defer_at) >= max_defer
+        ):
+            state.update({
+                "decision": "BLOCK",
+                "reason_code": "ADAPTIVE_BUY_DEFER_EXPIRED",
+                "last_evaluated_at": now,
+                "next_review_at": None,
+            })
+            deadline_at = float(first_defer_at) + max_defer
+            details = {
+                "timestamp": now,
+                "deadline_at": deadline_at,
+                "buy_number": buy_number,
+                "level_id": str(level.id),
+                "candidate_price": str(level.price),
+                "candidate_amount_quote": str(level.amount_quote),
+                "attempts": int(state.get("attempts", 0)),
+                "first_defer_at": float(first_defer_at),
+                "decision": "BLOCK",
+                "reason_code": "ADAPTIVE_BUY_DEFER_EXPIRED",
+            }
+            state["details"] = details
+            self._emit_decision_telemetry(
+                "ADAPTIVE_BUY_GATE",
+                reason_code="ADAPTIVE_BUY_DEFER_EXPIRED",
+                details=details,
+            )
+            self.logger().warning(
+                "[ADAPTIVE_BUY_GATE] executor=%s pair=%s buy=%s level=%s "
+                "decision=BLOCK reason=ADAPTIVE_BUY_DEFER_EXPIRED deadline=%s",
+                self.config.id,
+                self.config.trading_pair,
+                buy_number,
+                level.id,
+                deadline_at,
+            )
             return "BLOCK"
 
         state["attempts"] = int(state.get("attempts", 0)) + 1
@@ -730,13 +786,11 @@ class GridExecutor(ExecutorBase):
 
     def _cancel_adaptive_open_buy(self, tracked_order) -> None:
         order_id = str(tracked_order.order_id)
-        connector = self._strategy.connectors.get(self.config.connector_name)
-        if (
-            connector
-            and getattr(connector, "accelerate_pending_cancel_polling", False)
-            and tracked_order.order is not None
-            and tracked_order.order.is_pending_cancel_confirmation is True
-        ):
+        order = getattr(tracked_order, "order", None)
+        if order is not None and bool(getattr(
+            order, "is_pending_cancel_confirmation", False
+        )):
+            self._adaptive_buy_cancel_requested_ids.add(order_id)
             return
         now = self._adaptive_buy_clock()
         counts = self._cancel_retry_counts()
@@ -744,19 +798,50 @@ class GridExecutor(ExecutorBase):
         if times is None:
             times = self._cancel_request_times = {}
         retry_count = counts.get(order_id, 0)
-        if retry_count >= int(getattr(self, "_cancel_max_retries", 5)):
+        max_retries = int(getattr(self, "_cancel_max_retries", 5))
+        if retry_count >= max_retries:
+            self.logger().error(
+                "[ADAPTIVE_BUY_CANCEL_EXHAUSTED] executor=%s pair=%s order=%s "
+                "attempts=%s; BUY remains fail-closed pending terminal evidence",
+                self.config.id,
+                self.config.trading_pair,
+                order_id,
+                retry_count,
+            )
+            self._cancel_exhausted_orders().add(order_id)
             return
         backoff = float(getattr(self, "_cancel_min_interval", 10.0)) * (retry_count + 1)
         if order_id in times and now - float(times[order_id]) < backoff:
             return
-        self._strategy.cancel(
-            connector_name=self.config.connector_name,
-            trading_pair=self.config.trading_pair,
-            order_id=order_id,
-        )
+
         self._adaptive_buy_cancel_requested_ids.add(order_id)
         times[order_id] = now
         counts[order_id] = retry_count + 1
+        try:
+            self._strategy.cancel(
+                connector_name=self.config.connector_name,
+                trading_pair=self.config.trading_pair,
+                order_id=order_id,
+            )
+        except Exception as exc:
+            self.logger().warning(
+                "[ADAPTIVE_BUY_CANCEL_ERROR] executor=%s pair=%s order=%s "
+                "attempt=%s/%s detail=%s",
+                self.config.id,
+                self.config.trading_pair,
+                order_id,
+                retry_count + 1,
+                max_retries,
+                exc,
+                exc_info=True,
+            )
+            self._emit_decision_telemetry(
+                "BUY_ORDER_CANCEL_REQUEST_FAILED",
+                reason_code="ADAPTIVE_BUY_CANCEL_ERROR",
+                order_id=order_id,
+                order_state="CANCEL_REQUEST_FAILED",
+            )
+            return
         self._emit_decision_telemetry(
             "BUY_ORDER_CANCEL_REQUESTED",
             reason_code="ADAPTIVE_BUY_RECHECK_BLOCK",
@@ -779,13 +864,23 @@ class GridExecutor(ExecutorBase):
                 continue
             if tracked.order is not None and bool(getattr(tracked.order, "is_filled", False)):
                 continue
-            last = float(self._adaptive_open_review_times.get(str(tracked.order_id), 0.0))
+            order_id = str(tracked.order_id)
+            if tracked.order is not None and bool(getattr(
+                tracked.order, "is_pending_cancel_confirmation", False
+            )):
+                self._adaptive_buy_cancel_requested_ids.add(order_id)
+                self._adaptive_buy_authorization = None
+                continue
+            last = float(self._adaptive_open_review_times.get(order_id, 0.0))
+            if order_id in self._adaptive_buy_cancel_requested_ids:
+                self._cancel_adaptive_open_buy(tracked)
+                continue
             if now - last < interval:
                 continue
-            self._adaptive_open_review_times[str(tracked.order_id)] = now
+            self._adaptive_open_review_times[order_id] = now
             decision = self._evaluate_adaptive_buy(level, buy_number)
             self._adaptive_buy_authorization = None
-            if decision == "BLOCK":
+            if decision != "ALLOW":
                 self._cancel_adaptive_open_buy(tracked)
 
     @staticmethod
@@ -1519,7 +1614,13 @@ class GridExecutor(ExecutorBase):
             self.logger().info(
                 "✅ NO_FILL_TIMEOUT with no inventory - safe shutdown"
             )
-            self.cancel_open_orders()
+            cancel_preserving_exit = getattr(
+                self, "_cancel_open_orders_preserving_exit", None
+            )
+            if callable(cancel_preserving_exit):
+                cancel_preserving_exit("NO_FILL_TIMEOUT")
+            else:
+                self.cancel_open_orders()
             self._status = RunnableStatus.SHUTTING_DOWN
             return True
 
@@ -1922,7 +2023,7 @@ class GridExecutor(ExecutorBase):
         By also cancelling grid close (sell) orders here we free ALL base tokens
         so the unwind sell covers the full position.
         """
-        self.cancel_open_orders()
+        self._cancel_open_orders_preserving_exit("FORCED_CLOSE")
 
     def _grid_orders_terminal(self) -> bool:
         """True only after every active grid BUY/TP has terminal connector state."""
@@ -2401,8 +2502,22 @@ class GridExecutor(ExecutorBase):
         self.update_grid_levels()
         await self._maybe_refresh_close_quote()
         self.update_metrics()
+        adaptive_review_failed = False
         if self.status == RunnableStatus.RUNNING:
-            self._review_adaptive_open_buys()
+            try:
+                self._review_adaptive_open_buys()
+            except Exception as exc:
+                if not self._adaptive_buy_gate_enabled():
+                    raise
+                adaptive_review_failed = True
+                self._adaptive_buy_authorization = None
+                self.logger().exception(
+                    "[ADAPTIVE_BUY_REVIEW_ERROR] executor=%s pair=%s; "
+                    "new BUYs blocked for this tick, exit controls continue: %s",
+                    self.config.id,
+                    self.config.trading_pair,
+                    exc,
+                )
         # FASE 1C: runs every tick regardless of status (RUNNING/SHUTTING_DOWN/
         # CLOSING) so post-fill monitoring (from post_fill_sampling_start_fill
         # onward) continues through the unwind process.
@@ -2423,10 +2538,23 @@ class GridExecutor(ExecutorBase):
                 return  # Timeout triggered, skip normal control logic
 
             if self.control_triple_barrier():
-                self.cancel_open_orders()
+                self._cancel_open_orders_preserving_exit("TRIPLE_BARRIER")
                 self._status = RunnableStatus.SHUTTING_DOWN
                 return
-            open_orders_to_create = self.get_open_orders_to_create()
+            open_orders_to_create = []
+            if not adaptive_review_failed:
+                try:
+                    open_orders_to_create = self.get_open_orders_to_create()
+                except Exception as exc:
+                    if not self._adaptive_buy_gate_enabled():
+                        raise
+                    self.logger().exception(
+                        "[ADAPTIVE_BUY_SELECTION_ERROR] executor=%s pair=%s; "
+                        "new BUYs blocked for this tick, close controls continue: %s",
+                        self.config.id,
+                        self.config.trading_pair,
+                        exc,
+                    )
             close_orders_to_create = self.get_close_orders_to_create()
             open_order_ids_to_cancel = self.get_open_order_ids_to_cancel()
             buy_cap_cancel_ids = self._get_buy_cap_order_ids_to_cancel()
@@ -2461,11 +2589,23 @@ class GridExecutor(ExecutorBase):
                         order_id=orders_id_to_cancel,
                         order_state="CANCEL_REQUESTED",
                     )
-                self._strategy.cancel(
-                    connector_name=self.config.connector_name,
-                    trading_pair=self.config.trading_pair,
-                    order_id=orders_id_to_cancel
-                )
+                try:
+                    self._strategy.cancel(
+                        connector_name=self.config.connector_name,
+                        trading_pair=self.config.trading_pair,
+                        order_id=orders_id_to_cancel,
+                    )
+                except Exception as exc:
+                    if not self._adaptive_buy_gate_enabled():
+                        raise
+                    self.logger().exception(
+                        "[ORDER_CANCEL_ERROR] executor=%s pair=%s order=%s; "
+                        "other exit controls continue: %s",
+                        self.config.id,
+                        self.config.trading_pair,
+                        orders_id_to_cancel,
+                        exc,
+                    )
 
             # ZOMBIE WATCHDOG: Reset close orders that exchange never confirmed
             self._check_zombie_close_orders()
@@ -2533,7 +2673,9 @@ class GridExecutor(ExecutorBase):
                                     f"(timeout: {stale_close_timeout}s) | "
                                     f"Cancel #{self._stale_close_cancel_count} to allow re-placement"
                                 )
-                                self.cancel_open_orders()
+                                self._cancel_open_orders_preserving_exit(
+                                    "STALE_CLOSE_ORDER"
+                                )
                                 # process_order_canceled_event will reset state
                                 return
                     else:
@@ -2617,6 +2759,9 @@ class GridExecutor(ExecutorBase):
                         return
                     self.update_position_metrics()
                     if not self._grid_orders_terminal():
+                        self._cancel_open_orders_preserving_exit(
+                            "GRACEFUL_TERMINAL_WAIT"
+                        )
                         self.logger().debug(
                             f"⏳ Cancel terminal-state wait: {self.config.trading_pair} "
                             "| grid BUY/TP orders still OPEN or PENDING_CANCEL"
@@ -2661,6 +2806,9 @@ class GridExecutor(ExecutorBase):
                         and not self._close_order_id):
                     self.update_position_metrics()
                     if not self._grid_orders_terminal():
+                        self._cancel_open_orders_preserving_exit(
+                            "AGGRESSIVE_TERMINAL_WAIT"
+                        )
                         self.logger().debug(
                             f"⏳ Aggressive retry wait: {self.config.trading_pair} "
                             "| grid BUY/TP orders still OPEN or PENDING_CANCEL"
@@ -3073,7 +3221,7 @@ class GridExecutor(ExecutorBase):
                 else:
                     await self.control_close_order()
         else:
-            self.cancel_open_orders()
+            self._cancel_open_orders_preserving_exit("SHUTDOWN_PROCESS")
         await self._sleep(5.0)
 
     async def control_close_order(self):
@@ -3121,7 +3269,9 @@ class GridExecutor(ExecutorBase):
                             f"(timeout: {stale_close_timeout}s) | "
                             f"Cancel #{self._stale_close_cancel_count} to allow re-placement"
                         )
-                        self.cancel_open_orders()
+                        self._cancel_open_orders_preserving_exit(
+                            "STALE_EXECUTOR_CLOSE_ORDER"
+                        )
                         return
                     if HAS_LOG_THROTTLE and should_log(f"close_wait_{self.config.id}", interval_sec=60):
                         self.logger().info("Waiting for close order to be filled")
@@ -3240,7 +3390,24 @@ class GridExecutor(ExecutorBase):
         candidate_buy_number = 0
         if custom_info.get("adaptive_buy_enabled") is True:
             self._ensure_buy_cap_state()
-            candidate_buy_number = len(self._executed_open_order_ids) + 1
+            configured_cap = self._configured_open_order_cap()
+            if configured_cap is None or configured_cap <= 0:
+                self._report_adaptive_buy_cap_error(configured_cap)
+                return
+            executed_count, _, reserved_count = self._buy_cap_counts()
+            if executed_count >= configured_cap:
+                self._emit_decision_telemetry(
+                    "BUY_DECISION_BLOCK",
+                    reason_code="BUY_CAP_REACHED",
+                )
+                return
+            if reserved_count > 0 or self._adaptive_buy_has_unresolved_open_order():
+                self._emit_decision_telemetry(
+                    "BUY_DECISION_BLOCK",
+                    reason_code="ADAPTIVE_BUY_UNRESOLVED_ORDER",
+                )
+                return
+            candidate_buy_number = executed_count + 1
         if custom_info.get("adaptive_buy_enabled") is True and not self._consume_adaptive_buy_authorization(
             level, candidate_buy_number
         ):
@@ -4380,6 +4547,11 @@ class GridExecutor(ExecutorBase):
         levels_allowed = self._filter_levels_by_activation_bounds()
         sorted_levels_by_proximity = self._sort_levels_by_proximity(levels_allowed)
         configured_cap = self._configured_open_order_cap()
+        if self._adaptive_buy_gate_enabled() and (
+            configured_cap is None or configured_cap <= 0
+        ):
+            self._report_adaptive_buy_cap_error(configured_cap)
+            return []
         if configured_cap is None:
             return sorted_levels_by_proximity[:self.config.max_orders_per_batch]
 
@@ -4840,7 +5012,12 @@ class GridExecutor(ExecutorBase):
         total_cancels = open_order_count + close_order_count
 
         # Cancel orders
-        self.cancel_open_orders()
+        cancel_completed = self._cancel_open_orders_preserving_exit(
+            "PLACE_CLOSE_ORDER"
+        )
+        if not cancel_completed:
+            self._closing_in_progress = False
+            return
 
         # Wait for cancellations to be processed by exchange
         # On retry after "Insufficient balance", wait longer — the previous cancel
@@ -4858,6 +5035,15 @@ class GridExecutor(ExecutorBase):
                 f"{' (retry after Insufficient balance)' if is_retry else ''}..."
             )
             time.sleep(wait_time)
+        if not self._grid_orders_terminal():
+            self.logger().warning(
+                "[CLOSE_WAITING_FOR_TERMINAL_ORDERS] executor=%s pair=%s; "
+                "grid BUY/TP orders are not terminal, SELL remains blocked",
+                self.config.id,
+                self.config.trading_pair,
+            )
+            self._closing_in_progress = False
+            return
         min_order_size = getattr(self.trading_rules, "min_order_size", Decimal("0"))
 
         # PHASE 1 FIX: Get FRESH balance from exchange (not cached position_size)
@@ -5196,6 +5382,24 @@ class GridExecutor(ExecutorBase):
         self.close_type = close_type
         # Phase 3: State already set to CLOSING above, will transition to SHUTTING_DOWN on fill
 
+    def _cancel_open_orders_preserving_exit(self, stage: str) -> bool:
+        """Keep adaptive-only BUY failures from interrupting an exit transition."""
+        try:
+            self.cancel_open_orders()
+            return True
+        except Exception as exc:
+            if not self._adaptive_buy_gate_enabled():
+                raise
+            self.logger().exception(
+                "[EXIT_CANCEL_ERROR] executor=%s pair=%s stage=%s; "
+                "exit transition continues: %s",
+                self.config.id,
+                self.config.trading_pair,
+                stage,
+                exc,
+            )
+            return False
+
     def cancel_open_orders(self):
         """
         Cancel open orders with retry backoff to prevent excessive API calls.
@@ -5233,7 +5437,25 @@ class GridExecutor(ExecutorBase):
             order_id = order.order_id
             exhausted_order_ids = self._cancel_exhausted_orders()
             if order_id in exhausted_order_ids:
-                continue
+                if not (
+                    self._adaptive_buy_gate_enabled()
+                    and self.status == RunnableStatus.CLOSING
+                ):
+                    continue
+                last_attempt = float(cancel_request_times.get(order_id, 0.0))
+                retry_cycle = cancel_min_interval * cancel_max_retries
+                if current_time - last_attempt < retry_cycle:
+                    continue
+                exhausted_order_ids.discard(order_id)
+                cancel_retry_count[order_id] = 0
+                self.logger().warning(
+                    "[EXIT_CANCEL_RETRY_CYCLE] executor=%s pair=%s order=%s "
+                    "resuming after %ss cooldown",
+                    self.config.id,
+                    self.config.trading_pair,
+                    order_id,
+                    retry_cycle,
+                )
             connector = self._strategy.connectors.get(self.config.connector_name)
             accelerate_pending_cancel = bool(
                 connector
@@ -5278,16 +5500,16 @@ class GridExecutor(ExecutorBase):
                     )
                 continue
 
-            # Send cancel request
+            # Record the attempt before transport. A timeout/exception may still
+            # have reached the exchange, so retries must use the same backoff.
+            cancel_request_times[order_id] = current_time
+            cancel_retry_count[order_id] = retry_count + 1
+
             self._strategy.cancel(
                 connector_name=self.config.connector_name,
                 trading_pair=self.config.trading_pair,
-                order_id=order_id
+                order_id=order_id,
             )
-
-            # Update tracking
-            cancel_request_times[order_id] = current_time
-            cancel_retry_count[order_id] = retry_count + 1
 
             if retry_count == 0:
                 self.logger().debug(f"Executor ID: {self.config.id} - Canceling open order {order_id}")

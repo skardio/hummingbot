@@ -1,8 +1,12 @@
 """Regression tests for generic adaptive sequential BUY gating."""
+from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
-from hummingbot.strategy_v2.models.executors import TrackedOrder
+import pytest
+
+from hummingbot.strategy_v2.models.base import RunnableStatus
+from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 from multi_coin_grid_pro.tests.unit.test_min_viable_grid_live import _executor
 
 
@@ -135,20 +139,39 @@ def test_defer_then_recovery_uses_single_deadline_and_bounded_interval():
     assert state["decision"] == "ALLOW"
 
 
-def test_defer_timeout_blocks_without_switching_to_another_level():
+def test_defer_timeout_blocks_and_emits_terminal_transition_once():
     executor, _levels = _adaptive_executor()
     _prepare_buy_two(executor)
     controller = _controller_for(executor, "DEFER", "MARKET_TEMPORARY")
+    writer = Mock()
+    executor._decision_telemetry = writer
     assert executor.get_open_orders_to_create() == []
     first_level = executor._adaptive_buy_gate_states["2"]["level_id"]
 
     _set_clock(executor, 1234568191)
+    assert executor.get_open_orders_to_create() == []
     assert executor.get_open_orders_to_create() == []
     state = executor._adaptive_buy_gate_states["2"]
     assert state["decision"] == "BLOCK"
     assert state["reason_code"] == "ADAPTIVE_BUY_DEFER_EXPIRED"
     assert state["level_id"] == first_level
     assert controller.evaluate_adaptive_buy.call_count == 1
+
+    timeout_events = [
+        call.args[0]
+        for call in writer.emit.call_args_list
+        if (
+            call.args[0].event_type == "ADAPTIVE_BUY_GATE"
+            and call.args[0].reason_code == "ADAPTIVE_BUY_DEFER_EXPIRED"
+        )
+    ]
+    assert len(timeout_events) == 1
+    details = __import__("json").loads(timeout_events[0].details_json)
+    assert details["buy_number"] == 2
+    assert details["level_id"] == first_level
+    assert details["attempts"] == 1
+    assert details["deadline_at"] == 1234568190.0
+    assert details["timestamp"] == 1234568191.0
 
 
 def test_old_allow_cannot_be_reused_after_clock_advance():
@@ -224,16 +247,71 @@ def test_cap_one_never_selects_buy_two():
     assert executor.get_open_orders_to_create() == []
 
 
-def test_cap_three_and_four_reassess_each_number_independently():
-    for cap, expected_number in ((3, 3), (4, 4)):
-        executor, _levels = _adaptive_executor(cap=cap)
-        executor._executed_open_order_ids = {f"BUY-{i}" for i in range(1, cap)}
-        controller = _controller_for(executor)
+@pytest.mark.parametrize("cap", [1, 2, 3, 4])
+def test_cap_one_through_four_preserve_hard_limit(cap):
+    executor, _levels = _adaptive_executor(cap=cap)
+    executor._executed_open_order_ids = {
+        f"BUY-{i}" for i in range(1, cap)
+    }
+    controller = _controller_for(executor)
+
+    if cap == 1:
         selected = executor.get_open_orders_to_create()
         assert len(selected) == 1
-        request = controller.evaluate_adaptive_buy.call_args.args[0]
-        assert request["buy_number"] == expected_number
-        assert str(expected_number) in executor._adaptive_buy_gate_states
+        controller.evaluate_adaptive_buy.assert_not_called()
+        executor._executed_open_order_ids = {"BUY-1"}
+        assert executor.get_open_orders_to_create() == []
+        return
+
+    selected = executor.get_open_orders_to_create()
+    assert len(selected) == 1
+    request = controller.evaluate_adaptive_buy.call_args.args[0]
+    assert request["buy_number"] == cap
+    assert request["configured_cap"] == cap
+    assert str(cap) in executor._adaptive_buy_gate_states
+
+
+def test_adaptive_enabled_without_effective_cap_blocks_new_buy():
+    executor, _levels = _adaptive_executor(cap=None)
+    writer = Mock()
+    executor._decision_telemetry = writer
+
+    assert executor.get_open_orders_to_create() == []
+
+    event = next(
+        call.args[0]
+        for call in writer.emit.call_args_list
+        if call.args[0].event_type == "BUY_DECISION_BLOCK"
+    )
+    assert event.reason_code == "ADAPTIVE_BUY_CAP_INVALID"
+
+
+def test_direct_open_placement_cannot_bypass_missing_cap_or_second_buy_number_one():
+    executor, levels = _adaptive_executor(cap=None)
+    executor._validated_place_order = Mock(return_value="BUY-1")
+    executor._buy_book_ready = Mock(return_value=True)
+
+    executor.adjust_and_place_open_order(levels[0])
+
+    executor._validated_place_order.assert_not_called()
+
+    executor, levels = _adaptive_executor(cap=2)
+    executor._buy_book_ready = Mock(return_value=True)
+    executor._get_open_order_candidate = Mock(return_value=SimpleNamespace(
+        amount=0.1,
+        price=levels[0].price,
+        order_side=levels[0].side,
+    ))
+    executor.adjust_order_candidates = Mock()
+    executor.connectors["bitget"].quantize_order_price = Mock(return_value=levels[0].price)
+    executor._colliding_open_buy_order_id = Mock(return_value=None)
+    executor._validated_place_order = Mock(return_value="BUY-1")
+
+    executor.adjust_and_place_open_order(levels[0])
+    executor.adjust_and_place_open_order(levels[1])
+
+    executor._validated_place_order.assert_called_once()
+    assert executor._adaptive_buy_order_numbers == {"BUY-1": 1}
 
 
 def test_restart_restores_block_per_buy_without_cross_level_bypass():
@@ -297,20 +375,81 @@ def test_open_additional_buy_recheck_cancels_only_on_block_and_dedupes():
     assert "BUY-2" not in executor._adaptive_buy_cancel_requested_ids
 
 
-def test_open_additional_buy_defer_does_not_cancel_or_replace_order():
-    executor, _levels = _adaptive_executor()
+def _live_adaptive_buy_two(executor, decision="DEFER", reason="STALE_MARKET_DATA"):
     _prepare_buy_two(executor)
-    _controller_for(executor, "DEFER", "STALE_MARKET_DATA")
+    controller = _controller_for(executor, decision, reason)
     order = TrackedOrder(order_id="BUY-2")
-    order.order = SimpleNamespace(is_filled=False, is_pending_cancel_confirmation=False)
+    order.order = SimpleNamespace(
+        executed_amount_base=0,
+        is_filled=False,
+        is_pending_cancel_confirmation=False,
+    )
     executor.grid_levels[0].active_open_order = order
     executor._adaptive_buy_order_numbers["BUY-2"] = 2
-    executor._strategy.cancel = Mock()
     executor.update_grid_levels()
+    return controller, order
+
+
+def test_open_additional_buy_defer_cancels_without_waiting_for_deadline():
+    executor, _levels = _adaptive_executor()
+    controller, order = _live_adaptive_buy_two(executor)
+    executor._strategy.cancel = Mock()
 
     executor._review_adaptive_open_buys()
+
+    executor._strategy.cancel.assert_called_once_with(
+        connector_name="bitget", trading_pair="SOL-USDT", order_id="BUY-2"
+    )
+    assert order.order_id in executor._adaptive_buy_cancel_requested_ids
+    assert executor._adaptive_buy_gate_states["2"]["reason_code"] == "STALE_MARKET_DATA"
+    assert controller.evaluate_adaptive_buy.call_count == 1
+
+
+def test_unplaced_additional_buy_defer_keeps_bounded_reassessment():
+    executor, _levels = _adaptive_executor()
+    _prepare_buy_two(executor)
+    controller = _controller_for(executor, "DEFER", "STALE_MARKET_DATA")
+    executor._strategy.cancel = Mock()
+
+    assert executor.get_open_orders_to_create() == []
     executor._strategy.cancel.assert_not_called()
-    assert executor.grid_levels[0].active_open_order.order_id == "BUY-2"
+    assert controller.evaluate_adaptive_buy.call_count == 1
+
+    assert executor.get_open_orders_to_create() == []
+    assert controller.evaluate_adaptive_buy.call_count == 1
+
+
+def test_open_buy_cancel_waits_for_terminal_event_before_new_evaluation():
+    executor, _levels = _adaptive_executor()
+    controller, _order = _live_adaptive_buy_two(executor)
+    executor._strategy.cancel = Mock()
+
+    executor._review_adaptive_open_buys()
+    _set_clock(executor, 1234567920)
+    executor._review_adaptive_open_buys()
+
+    assert controller.evaluate_adaptive_buy.call_count == 1
+    assert executor._strategy.cancel.call_count == 2
+
+    _set_clock(executor, 1234567930)
+    executor._review_adaptive_open_buys()
+    assert controller.evaluate_adaptive_buy.call_count == 1
+    assert executor._strategy.cancel.call_count == 2
+
+
+def test_pending_cancel_blocks_duplicate_request_and_re_evaluation():
+    executor, _levels = _adaptive_executor()
+    controller, order = _live_adaptive_buy_two(executor)
+    order.order.is_pending_cancel_confirmation = True
+    executor._strategy.cancel = Mock()
+
+    executor._review_adaptive_open_buys()
+    _set_clock(executor, 1234567930)
+    executor._review_adaptive_open_buys()
+
+    assert controller.evaluate_adaptive_buy.call_count == 0
+    executor._strategy.cancel.assert_not_called()
+    assert "BUY-2" in executor._adaptive_buy_cancel_requested_ids
 
 
 def test_open_buy_recheck_never_touches_sell_levels():
@@ -407,6 +546,35 @@ def test_controller_allows_buy_two_inside_existing_reservation_despite_low_bucke
     )
 
 
+def test_executor_uses_real_controller_for_buy_two_selection():
+    executor, levels = _adaptive_executor(cap=2)
+    reservation = sum(
+        (level.amount_quote for level in levels[:2]), Decimal("0")
+    )
+    executor.config.custom_info.update({
+        "financial_reservation": str(reservation),
+        "entry_bucket_limit_quote": "42",
+        "entry_bucket_available_after": "20.349",
+        "planned_grid_levels": 6,
+        "executable_buy_levels": 2,
+        "buy_level_commitments": {
+            level.id: str(level.amount_quote)
+            for level in levels[:2]
+        },
+    })
+    _prepare_buy_two(executor)
+    controller = _controller_for_live_evaluation()
+    controller.active_coins["SOL-USDT"] = str(executor.config.id)
+    executor.config.controller_id = "main"
+    executor._strategy.controllers = {"main": controller}
+
+    selected = executor.get_open_orders_to_create()
+
+    assert len(selected) == 1
+    assert executor._adaptive_buy_gate_states["2"]["decision"] == "ALLOW"
+    controller._evaluate_smart_entry_v2.assert_called_once()
+
+
 def test_controller_defers_stale_data_and_mtf_rejection():
     ctrl = _controller_for_live_evaluation()
     ctrl.staleness_guard.is_data_fresh.return_value = SimpleNamespace(
@@ -487,6 +655,273 @@ def test_batch_size_one_still_does_not_bypass_open_buy_guard():
     executor.grid_levels[0].active_open_order = TrackedOrder(order_id="BUY-1")
     executor.update_grid_levels()
     assert executor.get_open_orders_to_create() == []
+
+
+@pytest.mark.parametrize("adaptive_enabled", [True, False])
+def test_no_fill_timeout_cancel_exception_preserves_enabled_exit_or_disabled_behavior(
+    adaptive_enabled,
+):
+    executor, _levels = _adaptive_executor(
+        adaptive_buy_enabled=adaptive_enabled,
+    )
+    order = TrackedOrder(order_id="BUY-2")
+    order.order = SimpleNamespace(
+        is_pending_cancel_confirmation=False,
+        is_filled=False,
+    )
+    executor.grid_levels[0].active_open_order = order
+    executor._status = RunnableStatus.RUNNING
+    executor._start_timestamp = 0
+    executor._last_fill_timestamp = None
+    executor.position_size_base = Decimal("0")
+    executor.update_position_metrics = Mock()
+    executor.config.custom_info["no_fill_timeout_sec"] = 1
+    executor._strategy.cancel = Mock(side_effect=RuntimeError("cancel unavailable"))
+    executor.update_grid_levels()
+
+    if adaptive_enabled:
+        assert executor._check_timeout_triggers() is True
+        assert executor.status == RunnableStatus.SHUTTING_DOWN
+    else:
+        with pytest.raises(RuntimeError, match="cancel unavailable"):
+            executor._check_timeout_triggers()
+
+
+@pytest.mark.asyncio
+async def test_forced_close_cancel_exception_preserves_exit_transition():
+    executor, _levels = _adaptive_executor()
+    order = TrackedOrder(order_id="BUY-2")
+    order.order = SimpleNamespace(
+        is_pending_cancel_confirmation=False,
+        is_filled=False,
+    )
+    executor.grid_levels[0].active_open_order = order
+    executor._strategy.cancel = Mock(side_effect=RuntimeError("cancel unavailable"))
+    executor.update_position_metrics = Mock()
+    executor.position_size_base = Decimal("0")
+    executor.update_grid_levels()
+
+    executor.start_forced_close(CloseType.TIME_LIMIT)
+
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+    assert executor._unwind_phase == "DONE"
+
+
+def test_close_placement_stops_when_adaptive_cancel_request_fails():
+    executor, _levels = _adaptive_executor()
+    order = TrackedOrder(order_id="BUY-2")
+    order.order = SimpleNamespace(
+        is_pending_cancel_confirmation=False,
+        is_filled=False,
+    )
+    executor.grid_levels[0].active_open_order = order
+    executor.update_grid_levels()
+    executor._close_price_unreliable = Mock(return_value=False)
+    executor._cancel_open_orders_preserving_exit = Mock(return_value=False)
+    executor.place_order = Mock(return_value="SELL-1")
+
+    executor.place_close_order_and_cancel_open_orders(
+        close_type=CloseType.TIME_LIMIT,
+        order_amount=Decimal("1"),
+    )
+
+    executor.place_order.assert_not_called()
+    assert executor._closing_in_progress is False
+    assert executor.status == RunnableStatus.CLOSING
+
+
+def test_closing_restarts_exhausted_cancel_cycle_after_backoff():
+    executor, _levels = _adaptive_executor()
+    order = TrackedOrder(order_id="BUY-2")
+    order.order = SimpleNamespace(
+        is_pending_cancel_confirmation=False,
+        is_filled=False,
+    )
+    executor.grid_levels[0].active_open_order = order
+    executor.update_grid_levels()
+    executor._status = RunnableStatus.CLOSING
+    executor._strategy.cancel = Mock()
+    executor._cancel_exhausted_orders().add("BUY-2")
+    executor._cancel_retry_count = {"BUY-2": 5}
+    executor._cancel_request_times = {"BUY-2": 1234567890.0}
+    _set_clock(executor, 1234567940)
+
+    executor.cancel_open_orders()
+
+    executor._strategy.cancel.assert_called_once()
+    assert "BUY-2" not in executor._cancel_exhausted_orders()
+    assert executor._cancel_retry_count["BUY-2"] == 1
+
+
+@pytest.mark.asyncio
+async def test_closing_retries_failed_cancel_before_selling_inventory():
+    executor, _levels = _adaptive_executor()
+    order = TrackedOrder(order_id="BUY-2")
+    order.order = SimpleNamespace(
+        is_pending_cancel_confirmation=False,
+        is_filled=False,
+    )
+    executor.grid_levels[0].active_open_order = order
+    executor._strategy.cancel = Mock(side_effect=[
+        RuntimeError("cancel unavailable"), None
+    ])
+    executor.update_position_metrics = Mock()
+    executor.position_size_base = Decimal("1")
+    executor.update_grid_levels()
+
+    executor.start_forced_close(CloseType.TIME_LIMIT)
+    assert executor.status == RunnableStatus.CLOSING
+    assert executor._strategy.cancel.call_count == 1
+
+    _set_clock(executor, 1234567920)
+    executor._maybe_refresh_close_quote = AsyncMock()
+    executor.update_metrics = Mock()
+    executor._maybe_sample_post_fill_risk = Mock()
+    executor._record_regime_exit = Mock()
+    executor._check_unwind_phase_transition = AsyncMock()
+    executor._check_bounded_close_escalation = Mock(return_value=False)
+    executor._grid_orders_terminal = Mock(return_value=False)
+    executor._place_graceful_close_orders = Mock()
+
+    await executor.control_task()
+
+    assert executor._strategy.cancel.call_count == 2
+    assert executor._cancel_retry_count["BUY-2"] == 2
+    executor._place_graceful_close_orders.assert_not_called()
+    assert executor.status == RunnableStatus.CLOSING
+
+
+@pytest.mark.asyncio
+async def test_adaptive_review_or_telemetry_exception_never_skips_exit_controls():
+    executor, _levels = _adaptive_executor()
+    executor._status = RunnableStatus.RUNNING
+    executor.update_grid_levels = Mock()
+    executor._maybe_refresh_close_quote = AsyncMock()
+    executor.update_metrics = Mock()
+    executor._review_adaptive_open_buys = Mock(
+        side_effect=RuntimeError("telemetry emit failed")
+    )
+    executor._maybe_sample_post_fill_risk = Mock()
+    executor._record_regime_exit = Mock()
+    executor._check_timeout_triggers = Mock(return_value=False)
+    executor.control_triple_barrier = Mock(return_value=True)
+    executor.cancel_open_orders = Mock()
+
+    await executor.control_task()
+
+    executor.control_triple_barrier.assert_called_once()
+    executor.cancel_open_orders.assert_called_once()
+    assert executor.status == RunnableStatus.SHUTTING_DOWN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger_stop_loss", [True, False])
+async def test_adaptive_cancel_exception_never_skips_exit_controls(trigger_stop_loss):
+    executor, _levels = _adaptive_executor()
+    _controller, _order = _live_adaptive_buy_two(executor)
+    executor._status = RunnableStatus.RUNNING
+    executor._strategy.cancel = Mock(side_effect=RuntimeError("cancel unavailable"))
+    executor.update_grid_levels = Mock()
+    executor._maybe_refresh_close_quote = AsyncMock()
+    executor.update_metrics = Mock()
+    executor._maybe_sample_post_fill_risk = Mock()
+    executor._record_regime_exit = Mock()
+    executor._check_timeout_triggers = Mock(return_value=False)
+    executor.control_triple_barrier = Mock(return_value=trigger_stop_loss)
+    executor.get_open_orders_to_create = Mock(return_value=[])
+    sell_level = executor.grid_levels[-1]
+    executor.get_close_orders_to_create = Mock(return_value=[] if trigger_stop_loss else [sell_level])
+    executor.get_open_order_ids_to_cancel = Mock(return_value=[])
+    executor._get_buy_cap_order_ids_to_cancel = Mock(return_value=[])
+    executor.get_close_order_ids_to_cancel = Mock(return_value=[])
+    executor.adjust_and_place_open_order = Mock()
+    executor.adjust_and_place_close_order = Mock()
+    executor._refresh_connector_balances = AsyncMock()
+
+    await executor.control_task()
+
+    executor.control_triple_barrier.assert_called_once()
+    if trigger_stop_loss:
+        assert executor.status == RunnableStatus.SHUTTING_DOWN
+        executor.adjust_and_place_close_order.assert_not_called()
+    else:
+        executor.adjust_and_place_close_order.assert_called_once_with(sell_level)
+    assert executor._cancel_retry_count["BUY-2"] == 1
+
+
+def test_partial_fill_during_adaptive_cancel_counts_once_and_blocks_replacement():
+    executor, _levels = _adaptive_executor()
+    _controller, order = _live_adaptive_buy_two(executor)
+    order.order.executed_amount_base = 0.05
+    executor._strategy.cancel = Mock()
+    executor._order_belongs_to_this_executor = Mock(return_value=True)
+    executor.update_tracked_orders_with_order_id = Mock()
+
+    executor._review_adaptive_open_buys()
+    executor.process_order_filled_event(None, executor.connectors["bitget"], SimpleNamespace(
+        timestamp=1234567890,
+        order_id="BUY-2",
+        trading_pair="SOL-USDT",
+        trade_type=executor.config.side,
+        price=100,
+        amount=0.05,
+        exchange_trade_id="partial-buy-2",
+    ))
+
+    assert executor._executed_open_order_ids == {"BUY-1", "BUY-2"}
+    assert executor.get_open_orders_to_create() == []
+    assert executor._strategy.cancel.call_count == 1
+
+
+def test_late_fill_after_confirmed_cancel_reconciles_without_replacement():
+    executor, _levels = _adaptive_executor()
+    _controller, _order = _live_adaptive_buy_two(executor)
+    executor._strategy.cancel = Mock()
+    executor._order_belongs_to_this_executor = Mock(return_value=True)
+    executor.update_tracked_orders_with_order_id = Mock()
+    executor._review_adaptive_open_buys()
+    executor.process_order_canceled_event(
+        None, executor.connectors["bitget"], SimpleNamespace(order_id="BUY-2")
+    )
+    retired = executor._retired_open_orders["BUY-2"]
+    retired.order = Mock(
+        executed_amount_base=0.1,
+        executed_amount_quote=10,
+        average_executed_price=100,
+        cum_fees_base=0,
+        cum_fees_quote=0,
+        client_order_id="BUY-2",
+    )
+    retired.order.to_json.return_value = {
+        "client_order_id": "BUY-2",
+        "trading_pair": "SOL-USDT",
+        "trade_type": "BUY",
+        "executed_amount_base": "0.1",
+        "executed_amount_quote": "10",
+        "order_fills": {
+            "late": {
+                "fill_timestamp": 1234567890000,
+                "fill_price": "100",
+                "fill_base_amount": "0.1",
+                "fill_quote_amount": "10",
+            }
+        },
+    }
+
+    executor.process_order_filled_event(None, executor.connectors["bitget"], SimpleNamespace(
+        timestamp=1234567890,
+        order_id="BUY-2",
+        trading_pair="SOL-USDT",
+        trade_type=executor.config.side,
+        price=100,
+        amount=0.1,
+        exchange_trade_id="late-after-cancel",
+    ))
+
+    assert executor._executed_open_order_ids == {"BUY-1", "BUY-2"}
+    assert executor._cancelled_open_fill_base_by_order["BUY-2"] == Decimal("0.1")
+    assert executor.get_open_orders_to_create() == []
+    executor._strategy.cancel.assert_called_once()
 
 
 def test_late_fill_after_adaptive_cancel_is_recorded_once_without_new_order():
