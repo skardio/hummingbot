@@ -836,7 +836,7 @@ class GridExecutor(ExecutorBase):
                 exc_info=True,
             )
             self._emit_decision_telemetry(
-                "BUY_ORDER_CANCEL_REQUEST_FAILED",
+                "BUY_ORDER_CANCEL_FAILED",
                 reason_code="ADAPTIVE_BUY_CANCEL_ERROR",
                 order_id=order_id,
                 order_state="CANCEL_REQUEST_FAILED",
@@ -5435,12 +5435,26 @@ class GridExecutor(ExecutorBase):
                 continue
 
             order_id = order.order_id
+            adaptive_exit = (
+                self._adaptive_buy_gate_enabled()
+                and self.status in {
+                    RunnableStatus.CLOSING,
+                    RunnableStatus.SHUTTING_DOWN,
+                }
+            )
+            pending_cancel = bool(
+                order.order is not None
+                and order.order.is_pending_cancel_confirmation is True
+            )
+            if adaptive_exit and pending_cancel:
+                self.logger().debug(
+                    f"Executor ID: {self.config.id} - Adaptive exit cancel "
+                    f"confirmation pending for {order_id}; not sending duplicate"
+                )
+                continue
             exhausted_order_ids = self._cancel_exhausted_orders()
             if order_id in exhausted_order_ids:
-                if not (
-                    self._adaptive_buy_gate_enabled()
-                    and self.status == RunnableStatus.CLOSING
-                ):
+                if not adaptive_exit:
                     continue
                 last_attempt = float(cancel_request_times.get(order_id, 0.0))
                 retry_cycle = cancel_min_interval * cancel_max_retries
@@ -5462,9 +5476,8 @@ class GridExecutor(ExecutorBase):
                 and getattr(connector, "accelerate_pending_cancel_polling", False)
             )
             if (
-                accelerate_pending_cancel
-                and order.order is not None
-                and order.order.is_pending_cancel_confirmation is True
+                (accelerate_pending_cancel or adaptive_exit)
+                and pending_cancel
             ):
                 self.logger().debug(
                     f"Executor ID: {self.config.id} - Cancel confirmation pending for {order_id}; "

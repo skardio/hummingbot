@@ -1,4 +1,6 @@
 """Regression tests for generic adaptive sequential BUY gating."""
+import sqlite3
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -730,7 +732,11 @@ def test_close_placement_stops_when_adaptive_cancel_request_fails():
     assert executor.status == RunnableStatus.CLOSING
 
 
-def test_closing_restarts_exhausted_cancel_cycle_after_backoff():
+@pytest.mark.parametrize(
+    "exit_status",
+    [RunnableStatus.CLOSING, RunnableStatus.SHUTTING_DOWN],
+)
+def test_exit_restarts_exhausted_cancel_cycle_after_backoff(exit_status):
     executor, _levels = _adaptive_executor()
     order = TrackedOrder(order_id="BUY-2")
     order.order = SimpleNamespace(
@@ -739,18 +745,109 @@ def test_closing_restarts_exhausted_cancel_cycle_after_backoff():
     )
     executor.grid_levels[0].active_open_order = order
     executor.update_grid_levels()
-    executor._status = RunnableStatus.CLOSING
+    executor._status = exit_status
     executor._strategy.cancel = Mock()
     executor._cancel_exhausted_orders().add("BUY-2")
     executor._cancel_retry_count = {"BUY-2": 5}
     executor._cancel_request_times = {"BUY-2": 1234567890.0}
-    _set_clock(executor, 1234567940)
+    _set_clock(executor, 1234567939)
 
+    executor.cancel_open_orders()
+    executor._strategy.cancel.assert_not_called()
+    assert "BUY-2" in executor._cancel_exhausted_orders()
+
+    _set_clock(executor, 1234567940)
     executor.cancel_open_orders()
 
     executor._strategy.cancel.assert_called_once()
     assert "BUY-2" not in executor._cancel_exhausted_orders()
     assert executor._cancel_retry_count["BUY-2"] == 1
+
+
+@pytest.mark.parametrize(
+    "exit_status",
+    [RunnableStatus.CLOSING, RunnableStatus.SHUTTING_DOWN],
+)
+def test_adaptive_exit_keeps_pending_cancel_without_duplicate_request(exit_status):
+    executor, _levels = _adaptive_executor()
+    order = TrackedOrder(order_id="BUY-2")
+    order.order = SimpleNamespace(
+        is_pending_cancel_confirmation=True,
+        is_filled=False,
+    )
+    executor.grid_levels[0].active_open_order = order
+    executor.update_grid_levels()
+    executor._status = exit_status
+    executor.connectors["bitget"].accelerate_pending_cancel_polling = False
+    executor._strategy.cancel = Mock()
+    executor._cancel_exhausted_orders().add("BUY-2")
+    executor._cancel_retry_count = {"BUY-2": 5}
+    executor._cancel_request_times = {"BUY-2": 1234567890.0}
+    _set_clock(executor, 1234569000)
+
+    executor.cancel_open_orders()
+
+    executor._strategy.cancel.assert_not_called()
+    assert executor._cancel_retry_count["BUY-2"] == 5
+    assert "BUY-2" in executor._cancel_exhausted_orders()
+
+
+@pytest.mark.parametrize(
+    "exit_status",
+    [RunnableStatus.CLOSING, RunnableStatus.SHUTTING_DOWN],
+)
+def test_adaptive_disabled_preserves_exhausted_cancel_skip(exit_status):
+    executor, _levels = _adaptive_executor(adaptive_buy_enabled=False)
+    order = TrackedOrder(order_id="BUY-2")
+    order.order = SimpleNamespace(
+        is_pending_cancel_confirmation=False,
+        is_filled=False,
+    )
+    executor.grid_levels[0].active_open_order = order
+    executor.update_grid_levels()
+    executor._status = exit_status
+    executor._strategy.cancel = Mock()
+    executor._cancel_exhausted_orders().add("BUY-2")
+    executor._cancel_retry_count = {"BUY-2": 5}
+    executor._cancel_request_times = {"BUY-2": 1234567890.0}
+    _set_clock(executor, 1234569000)
+
+    executor.cancel_open_orders()
+
+    executor._strategy.cancel.assert_not_called()
+    assert executor._cancel_retry_count["BUY-2"] == 5
+    assert "BUY-2" in executor._cancel_exhausted_orders()
+
+
+def test_adaptive_cancel_failure_is_persisted_by_real_telemetry_writer(tmp_path):
+    from multi_coin_grid_pro.observability.decision_telemetry import DecisionTelemetryWriter
+
+    executor, _levels = _adaptive_executor()
+    _controller, order = _live_adaptive_buy_two(executor)
+    _set_clock(executor, time.time())
+    executor._strategy.cancel = Mock(side_effect=RuntimeError("transport down"))
+    db_path = tmp_path / "adaptive-cancel.db"
+    writer = DecisionTelemetryWriter(str(db_path))
+    executor._decision_telemetry = writer
+
+    try:
+        executor._cancel_adaptive_open_buy(order)
+        assert writer.flush()
+    finally:
+        writer.close()
+
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            """SELECT event_type, reason_code, order_id, order_state
+               FROM DecisionTelemetryEvent
+               WHERE order_id = 'BUY-2'"""
+        ).fetchone()
+    assert row == (
+        "BUY_ORDER_CANCEL_FAILED",
+        "ADAPTIVE_BUY_CANCEL_ERROR",
+        "BUY-2",
+        "CANCEL_REQUEST_FAILED",
+    )
 
 
 @pytest.mark.asyncio
