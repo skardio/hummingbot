@@ -1887,11 +1887,14 @@ class GridExecutor(ExecutorBase):
                             f"(grace period: {close_grace_sec}s) | "
                             f"Cancelling maker order + forcing aggressive close for {self.config.trading_pair}"
                         )
-                        cancel_preserving_exit = getattr(
-                            self, "_cancel_open_orders_preserving_exit", None
+                        cancel_for_unwind = getattr(
+                            self, "_cancel_open_orders_for_unwind", None
                         )
-                        if callable(cancel_preserving_exit):
-                            if not cancel_preserving_exit("BOUNDED_CLOSE_TIMEOUT"):
+                        if callable(cancel_for_unwind):
+                            if not cancel_for_unwind(
+                                "BOUNDED_CLOSE_TIMEOUT",
+                                {str(self._close_order_id)},
+                            ):
                                 return True
                         else:
                             self._strategy.cancel(
@@ -2211,9 +2214,8 @@ class GridExecutor(ExecutorBase):
                     f"Escalating to aggressive close"
                 )
 
-                # Cancel all graceful close orders AND remaining grid close orders
+                # Route all unwind cancellations through one backoff-aware call.
                 self._cancel_graceful_close_orders()
-                self._cancel_remaining_grid_close_orders()
 
                 # Transition to aggressive phase
                 self._unwind_phase = "AGGRESSIVE"
@@ -2230,45 +2232,43 @@ class GridExecutor(ExecutorBase):
                 # Place aggressive close order (market or IOC)
                 await self._place_aggressive_close_orders(remaining_inventory)
 
+    def _cancel_open_orders_for_unwind(
+        self,
+        stage: str,
+        order_ids: Optional[set] = None,
+    ) -> bool:
+        """Request one backoff-aware unwind cancellation pass."""
+        try:
+            self.cancel_open_orders(order_ids=order_ids)
+            return True
+        except Exception as exc:
+            self.logger().exception(
+                "[UNWIND_CANCEL_ERROR] executor=%s pair=%s stage=%s: %s",
+                self.config.id,
+                self.config.trading_pair,
+                stage,
+                exc,
+            )
+            return False
+
     def _cancel_graceful_close_orders(self) -> None:
-        """Cancel all graceful close orders."""
-        for order_id in list(self._graceful_close_orders):
-            try:
-                self._strategy.cancel(
-                    connector_name=self.config.connector_name,
-                    trading_pair=self.config.trading_pair,
-                    order_id=order_id
-                )
-                self.logger().debug(f"Story B1: Cancelled graceful close order {order_id}")
-            except Exception as e:
-                self.logger().warning(f"Could not cancel graceful order {order_id}: {e}")
+        """Cancel graceful and remaining grid SELLs through one route."""
+        target_ids = {str(order_id) for order_id in self._graceful_close_orders}
+        if self._close_order_id:
+            target_ids.add(str(self._close_order_id))
+        target_ids.update(
+            str(level.active_close_order.order_id)
+            for level in getattr(self, "levels_by_state", {}).get(
+                GridLevelStates.CLOSE_ORDER_PLACED, []
+            )
+            if level.active_close_order is not None
+        )
+        self._cancel_open_orders_for_unwind(
+            "AGGRESSIVE_TRANSITION", target_ids
+        )
 
         # Terminal cancel/fill handling clears _close_order and _close_order_id.
         # Until then the graceful SELL remains owned and prevents replacement.
-
-    def _cancel_remaining_grid_close_orders(self) -> None:
-        """Cancel any remaining grid-level close (sell) orders to free locked base tokens.
-
-        Called before aggressive close to ensure the full inventory is available
-        for the MARKET sell order, preventing partial-fill orphans.
-        """
-        close_order_levels = self.levels_by_state.get(GridLevelStates.CLOSE_ORDER_PLACED, [])
-        for level in close_order_levels:
-            if level.active_close_order and level.active_close_order.order_id:
-                try:
-                    self._strategy.cancel(
-                        connector_name=self.config.connector_name,
-                        trading_pair=self.config.trading_pair,
-                        order_id=level.active_close_order.order_id
-                    )
-                    self.logger().debug(
-                        f"Story B1: Cancelled grid close order {level.active_close_order.order_id} "
-                        f"to free base tokens for aggressive close"
-                    )
-                except Exception as e:
-                    self.logger().warning(
-                        f"Could not cancel grid close order {level.active_close_order.order_id}: {e}"
-                    )
 
     async def _place_aggressive_close_orders(self, inventory: Decimal) -> None:
         """
@@ -5442,7 +5442,7 @@ class GridExecutor(ExecutorBase):
             )
             return False
 
-    def cancel_open_orders(self):
+    def cancel_open_orders(self, order_ids: Optional[set] = None):
         """
         Cancel open orders with retry backoff to prevent excessive API calls.
 
@@ -5462,6 +5462,12 @@ class GridExecutor(ExecutorBase):
             order.order_id for order in orders if order
         }:
             orders.append(self._close_order)
+        if order_ids is not None:
+            target_ids = {str(order_id) for order_id in order_ids}
+            orders = [
+                order for order in orders
+                if order and str(order.order_id) in target_ids
+            ]
 
         current_time = float(getattr(getattr(self, "_strategy", None), "current_timestamp", 0.0))
         cancel_retry_count = self._cancel_retry_counts()
@@ -5488,10 +5494,10 @@ class GridExecutor(ExecutorBase):
                 order.order is not None
                 and order.order.is_pending_cancel_confirmation is True
             )
-            if adaptive_exit and pending_cancel:
+            if pending_cancel:
                 self.logger().debug(
-                    f"Executor ID: {self.config.id} - Adaptive exit cancel "
-                    f"confirmation pending for {order_id}; not sending duplicate"
+                    f"Executor ID: {self.config.id} - Cancel confirmation pending "
+                    f"for {order_id}; not sending duplicate request"
                 )
                 continue
             exhausted_order_ids = self._cancel_exhausted_orders()
@@ -5512,21 +5518,6 @@ class GridExecutor(ExecutorBase):
                     order_id,
                     retry_cycle,
                 )
-            connector = self._strategy.connectors.get(self.config.connector_name)
-            accelerate_pending_cancel = bool(
-                connector
-                and getattr(connector, "accelerate_pending_cancel_polling", False)
-            )
-            if (
-                (accelerate_pending_cancel or adaptive_exit)
-                and pending_cancel
-            ):
-                self.logger().debug(
-                    f"Executor ID: {self.config.id} - Cancel confirmation pending for {order_id}; "
-                    "not sending a duplicate request"
-                )
-                continue
-
             # Check if we've exceeded max retries for this order
             retry_count = cancel_retry_count.get(order_id, 0)
             if retry_count >= cancel_max_retries:
@@ -7538,7 +7529,12 @@ class GridExecutor(ExecutorBase):
 
         if self._close_order and event.order_id == self._close_order.order_id:
             count_failure_once()
-            self._failed_orders.append(self._close_order.order_id)
+            failed_close = self._close_order
+            self._retired_close_orders[event.order_id] = failed_close
+            self._archive_partial_fill(failed_close)
+            self._record_executor_close_fill(failed_close)
+            self._graceful_close_orders.discard(event.order_id)
+            self._failed_orders.append(event.order_id)
             self._close_order = None
 
             # BITGET FIX: Handle price rejection on main close order

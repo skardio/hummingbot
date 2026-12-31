@@ -579,8 +579,7 @@ class TestAggressiveCloseRaceCondition:
         ex._unwind_close_reason.name = "NO_PROGRESS_TIMEOUT"
         ex.position_size_base = Decimal("36.51")
         ex.update_position_metrics = Mock()
-        ex._cancel_graceful_close_orders = Mock()
-        ex._cancel_remaining_grid_close_orders = Mock()
+        ex._cancel_open_orders_for_unwind = Mock(return_value=True)
         ex._graceful_close_orders = set()
         ex._closing_in_progress = False
         ex._close_order_id = None
@@ -592,7 +591,9 @@ class TestAggressiveCloseRaceCondition:
 
         assert ex._unwind_phase == "AGGRESSIVE"
         ex._place_aggressive_close_orders.assert_awaited_once_with(Decimal("36.51"))
-        ex._cancel_remaining_grid_close_orders.assert_called_once()
+        ex._cancel_open_orders_for_unwind.assert_called_once_with(
+            "AGGRESSIVE_TRANSITION", set()
+        )
 
     async def test_unwind_transition_cancels_grid_close_orders(self, executor):
         """Aggressive transition cancels grid close orders to free locked base tokens."""
@@ -603,21 +604,25 @@ class TestAggressiveCloseRaceCondition:
         ex._unwind_close_reason.name = "NO_PROGRESS_TIMEOUT"
         ex.position_size_base = Decimal("0.318202")
         ex.update_position_metrics = Mock()
-        ex._cancel_graceful_close_orders = Mock()
         ex._graceful_close_orders = set()
         ex._closing_in_progress = False
         ex._close_order_id = None
 
-        # Track call order
+        # Track call order through the consolidated cancel route.
         call_order = []
-        ex._cancel_graceful_close_orders = Mock(side_effect=lambda: call_order.append("graceful"))
-        ex._cancel_remaining_grid_close_orders = Mock(side_effect=lambda: call_order.append("grid_close"))
-        ex._place_aggressive_close_orders = AsyncMock(side_effect=lambda inv: call_order.append("aggressive"))
+        ex._cancel_open_orders_for_unwind = Mock(
+            side_effect=lambda *args, **kwargs: (
+                call_order.append("cancel") or True
+            )
+        )
+        ex._place_aggressive_close_orders = AsyncMock(
+            side_effect=lambda inv: call_order.append("aggressive")
+        )
 
         await ex._check_unwind_phase_transition()
 
-        assert call_order == ["graceful", "grid_close", "aggressive"], \
-            f"Expected graceful→grid_close→aggressive, got {call_order}"
+        assert call_order == ["cancel", "aggressive"], \
+            f"Expected cancel→aggressive, got {call_order}"
 
 
 class TestCancelNonEssentialOrders:

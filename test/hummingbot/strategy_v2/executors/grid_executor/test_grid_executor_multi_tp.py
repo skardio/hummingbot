@@ -458,7 +458,7 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
         ))
         self.assertEqual(self.ex.sell_count, 3)
 
-    async def test_connector_without_pending_cancel_opt_in_keeps_duplicate_retry_behavior(self):
+    async def test_pending_cancel_blocks_duplicate_request_without_connector_opt_in(self):
         self.fill("BUY-1", Decimal("6.84"))
         await self.tick()
         self.confirm_sells()
@@ -471,10 +471,11 @@ class TestGridExecutorMultiTakeProfit(IsolatedAsyncioWrapperTestCase, LoggerMixi
 
         self.executor.cancel_open_orders()
 
-        self.assertIn(
-            tracked_tp.client_order_id,
-            {call.kwargs["order_id"] for call in self.strategy.cancel.call_args_list},
-        )
+        cancelled_ids = {
+            call.kwargs["order_id"]
+            for call in self.strategy.cancel.call_args_list
+        }
+        self.assertNotIn(tracked_tp.client_order_id, cancelled_ids)
 
     async def test_additional_tp_is_capped_to_unlocked_balance(self):
         # Exchange holds less than tracked (e.g. unrecorded base fee): 2nd TP must not oversell.

@@ -23,7 +23,7 @@ from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecut
 from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
 from hummingbot.strategy_v2.executors.position_executor.data_types import TripleBarrierConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
-from hummingbot.strategy_v2.models.executors import CloseType
+from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
 # ---------------------------------------------------------------------------
 # Shared executor-level test helpers
@@ -863,6 +863,189 @@ class TestSafetyExitFeeAwareBypass(IsolatedAsyncioWrapperTestCase, LoggerMixinFo
         self.assertEqual(
             Decimal(sell_payload["executed_amount_quote"]), Decimal("25")
         )
+
+    async def test_failed_partial_close_preserves_remaining_inventory_and_ignores_extra_balance(self):
+        executor = self._prepare_timeout(2700)
+        level = executor.grid_levels[0]
+        open_order = MagicMock(
+            client_order_id="buy-1",
+            amount=Decimal("1"),
+            executed_amount_base=Decimal("1"),
+            executed_amount_quote=Decimal("100"),
+            price=Decimal("100"),
+            cumulative_fee_paid_base=Decimal("0"),
+            cumulative_fee_paid_quote=Decimal("0"),
+            base_asset="ETH",
+            quote_asset="USDT",
+            is_filled=True,
+            is_done=True,
+            order_fills={},
+        )
+        open_order.cumulative_fee_paid.side_effect = lambda token: Decimal("0")
+        level.active_open_order = TrackedOrder(order_id="buy-1")
+        level.active_open_order.order = open_order
+        executor.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED] = [level]
+
+        close = TrackedOrder(order_id="graceful-close-1")
+        close.order = MagicMock(
+            client_order_id="graceful-close-1",
+            executed_amount_base=Decimal("0.25"),
+            executed_amount_quote=Decimal("25"),
+            is_filled=False,
+            is_done=True,
+            is_failure=True,
+            order_fills={
+                "sell-1": {
+                    "fill_timestamp": 1_000_000_000,
+                    "fill_price": "100",
+                    "fill_base_amount": "0.25",
+                    "fill_quote_amount": "25",
+                }
+            },
+        )
+        close.order.to_json.return_value = {
+            "client_order_id": "graceful-close-1",
+            "trade_type": "SELL",
+            "executed_amount_base": "0.25",
+            "executed_amount_quote": "25",
+            "cumulative_fee_paid_base": "0",
+            "cumulative_fee_paid_quote": "0",
+            "order_fills": {
+                "sell-1": {
+                    "fill_timestamp": 1_000_000_000,
+                    "fill_price": "100",
+                    "fill_base_amount": "0.25",
+                    "fill_quote_amount": "25",
+                    "trade_id": "sell-1",
+                }
+            },
+        }
+        executor._close_order = close
+        executor._close_order_id = close.order_id
+        executor._retired_close_orders = {}
+        executor._graceful_close_orders.add(close.order_id)
+        executor.update_grid_levels = MagicMock()
+        executor.update_tracked_orders_with_order_id = MagicMock()
+        executor.update_position_metrics = (
+            GridExecutor.update_position_metrics.__get__(executor)
+        )
+
+        failed = MagicMock(order_id=close.order_id)
+        failed.__str__.return_value = "order failed"
+        executor.process_order_failed_event(None, None, failed)
+        executor.process_order_failed_event(None, None, failed)
+        executor.update_position_metrics()
+
+        self.assertEqual(executor.position_size_base, Decimal("0.75"))
+        self.assertEqual(
+            executor._executor_close_sold_base_by_order[close.order_id],
+            Decimal("0.25"),
+        )
+        connector = executor.connectors[executor.config.connector_name]
+        connector.get_available_balance.return_value = Decimal("1.25")
+        connector.get_balance.return_value = Decimal("1.25")
+        executor._refresh_connector_balances = AsyncMock()
+        executor._coerce_to_decimal = lambda value: Decimal(str(value))
+        executor._safe_get_total_balance = lambda _connector, _asset: Decimal("1.25")
+        amount = await executor._determine_close_order_amount(
+            executor.position_size_base
+        )
+        self.assertEqual(amount, Decimal("0.75"))
+
+        late = MagicMock(
+            timestamp=executor._strategy.current_timestamp,
+            order_id=close.order_id,
+            trading_pair=executor.config.trading_pair,
+            trade_type=TradeType.SELL,
+            price=Decimal("100"),
+            amount=Decimal("0.25"),
+            exchange_trade_id="sell-1",
+            trade_fee=None,
+        )
+        executor.process_order_filled_event(None, None, late)
+        executor.process_order_filled_event(None, None, late)
+        executor.update_position_metrics()
+        self.assertEqual(executor.position_size_base, Decimal("0.75"))
+        self.assertEqual(
+            executor._executor_close_sold_base_by_order[close.order_id],
+            Decimal("0.25"),
+        )
+
+    async def test_control_task_escalation_cancels_once_per_tick(self):
+        markets = (
+            ("bitget", "BTC-USDT"),
+            ("kraken", "BTC-USD"),
+            ("kraken", "BTC-EUR"),
+            ("okx", "BTC-USDC"),
+        )
+        for connector_name, trading_pair in markets:
+            for pending_cancel in (False, True):
+                with self.subTest(
+                    connector=connector_name,
+                    trading_pair=trading_pair,
+                    pending_cancel=pending_cancel,
+                ):
+                    config = _make_grid_config(close_grace_sec=600)
+                    executor = _make_executor(config)
+                    connector = executor.connectors[
+                        executor.config.connector_name
+                    ]
+                    connector.accelerate_pending_cancel_polling = False
+                    executor.config.connector_name = connector_name
+                    executor.config.trading_pair = trading_pair
+                    executor.connectors = {connector_name: connector}
+                    executor._strategy.connectors = executor.connectors
+                    executor._status = RunnableStatus.CLOSING
+                    executor._timeout_close_triggered = True
+                    executor._timeout_close_type = CloseType.NO_PROGRESS_TIMEOUT
+                    executor._unwind_phase = "GRACEFUL"
+                    executor._unwind_close_reason = CloseType.NO_PROGRESS_TIMEOUT
+                    executor._unwind_started_ts = (
+                        executor._strategy.current_timestamp - 620
+                    )
+                    executor._close_order_id = "graceful-close-1"
+                    executor._close_order = TrackedOrder(
+                        order_id="graceful-close-1"
+                    )
+                    in_flight = MagicMock(
+                        client_order_id="graceful-close-1",
+                        is_done=False,
+                        is_filled=False,
+                        is_pending_cancel_confirmation=pending_cancel,
+                        creation_timestamp=(
+                            executor._strategy.current_timestamp - 605
+                        ),
+                    )
+                    executor._close_order.order = in_flight
+                    executor._graceful_close_orders.add(
+                        "graceful-close-1"
+                    )
+                    executor.connectors[
+                        executor.config.connector_name
+                    ].in_flight_orders = {
+                        "graceful-close-1": in_flight,
+                    }
+                    executor.position_size_base = Decimal("0.75")
+                    executor.update_grid_levels = MagicMock()
+                    executor._maybe_refresh_close_quote = AsyncMock()
+                    executor.update_metrics = MagicMock()
+                    executor.update_position_metrics = MagicMock()
+                    executor._maybe_sample_post_fill_risk = MagicMock()
+                    executor._grid_orders_terminal = MagicMock(
+                        return_value=True
+                    )
+                    executor._place_aggressive_close_orders = AsyncMock()
+                    executor._strategy.cancel = MagicMock()
+
+                    await executor.control_task()
+                    expected_calls = 0 if pending_cancel else 1
+                    self.assertEqual(
+                        executor._strategy.cancel.call_count, expected_calls
+                    )
+                    await executor.control_task()
+                    self.assertEqual(
+                        executor._strategy.cancel.call_count, expected_calls
+                    )
 
     async def test_aggressive_close_waits_for_graceful_order_terminal_state(self):
         executor = self._prepare_timeout(2700)
