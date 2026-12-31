@@ -2270,6 +2270,29 @@ class GridExecutor(ExecutorBase):
         # Terminal cancel/fill handling clears _close_order and _close_order_id.
         # Until then the graceful SELL remains owned and prevents replacement.
 
+    def _current_aggressive_close_inventory(
+        self,
+        upper_bound: Decimal,
+    ) -> Decimal:
+        """Recompute owned inventory after an async yield and cap it safely."""
+        bounded_upper = max(Decimal("0"), upper_bound)
+        levels_by_state = getattr(self, "levels_by_state", {})
+        has_accounted_position = bool(
+            levels_by_state.get(GridLevelStates.OPEN_ORDER_FILLED, [])
+            or levels_by_state.get(GridLevelStates.CLOSE_ORDER_PLACED, [])
+            or getattr(self, "_executor_close_sold_base_by_order", {})
+            or getattr(self, "position_size_base", Decimal("0")) > Decimal("0")
+        )
+        if has_accounted_position:
+            self.update_position_metrics()
+            current = max(Decimal("0"), self.position_size_base)
+        else:
+            current = bounded_upper
+        bounded = min(bounded_upper, current)
+        if bounded <= Decimal("0"):
+            return Decimal("0")
+        return max(Decimal("0"), self._cap_sell_to_available(bounded))
+
     async def _place_aggressive_close_orders(self, inventory: Decimal) -> None:
         """
         Place aggressive close orders (market or taker IOC) for remaining inventory.
@@ -2313,21 +2336,23 @@ class GridExecutor(ExecutorBase):
         # Wait for balance unlock after graceful-order cancellation.
         # _determine_close_order_amount retries up to _close_balance_max_retries
         # times, sleeping _close_balance_retry_interval between each attempt.
+        inventory_upper_bound = inventory
         resolved = await self._determine_close_order_amount(inventory)
         if resolved is not None and resolved > Decimal("0"):
-            inventory = resolved
+            inventory_upper_bound = min(inventory_upper_bound, resolved)
         else:
-            # Fallback: cap to whatever is available right now
-            inventory = self._cap_sell_to_available(inventory)
-            if inventory <= Decimal("0"):
-                self.logger().warning(
-                    f"⚠️  Aggressive close: no available {self.config.trading_pair.split('-')[0]} "
-                    f"balance after waiting — transitioning to SHUTTING_DOWN"
-                )
-                self._status = RunnableStatus.SHUTTING_DOWN
-                self._unwind_phase = "DONE"
-                self._closing_in_progress = False
-                return
+            # Fallback: cap to whatever was available at the end of the wait.
+            inventory_upper_bound = self._cap_sell_to_available(
+                inventory_upper_bound
+            )
+        inventory = self._current_aggressive_close_inventory(
+            inventory_upper_bound
+        )
+        if inventory <= Decimal("0"):
+            self._status = RunnableStatus.SHUTTING_DOWN
+            self._unwind_phase = "DONE"
+            self._closing_in_progress = False
+            return
 
         # Never price a close order from a stale book: refresh or defer (no blind sell).
         if not await self._maybe_refresh_close_quote():
@@ -2337,6 +2362,15 @@ class GridExecutor(ExecutorBase):
                 f"❌ CLOSE_DEFERRED: {self.config.trading_pair} no reliable market price — "
                 f"position {float(inventory):.6f} stays open/visible, retry in {backoff_s:.0f}s"
             )
+            return
+
+        inventory = self._current_aggressive_close_inventory(
+            inventory_upper_bound
+        )
+        if inventory <= Decimal("0"):
+            self._status = RunnableStatus.SHUTTING_DOWN
+            self._unwind_phase = "DONE"
+            self._closing_in_progress = False
             return
 
         try:
@@ -4458,7 +4492,7 @@ class GridExecutor(ExecutorBase):
             if connector is None:
                 return inventory
             available = self._coerce_to_decimal(connector.get_available_balance(base_asset))
-            if Decimal("0") < available < inventory:
+            if Decimal("0") <= available < inventory:
                 self.logger().warning(
                     f"⚠️ Fee-adjusted unwind: capping sell from {inventory:.6f} to "
                     f"{available:.6f} {base_asset} (fees reduced actual balance)"

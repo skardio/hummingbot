@@ -119,11 +119,11 @@ class TestCapSellToAvailable:
         result = executor._cap_sell_to_available(Decimal("462"))
         assert result == Decimal("462")
 
-    async def test_returns_inventory_when_available_is_zero(self, executor, mock_connector):
-        """Zero available should not cap (0 is not > 0)."""
+    async def test_caps_to_zero_when_available_is_zero(self, executor, mock_connector):
+        """A verified zero available balance must never place a SELL."""
         mock_connector.get_available_balance.return_value = Decimal("0")
         result = executor._cap_sell_to_available(Decimal("462"))
-        assert result == Decimal("462")
+        assert result == Decimal("0")
 
     async def test_returns_inventory_on_connector_error(self, executor, mock_connector):
         """Graceful fallback on connector error."""

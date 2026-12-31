@@ -16,7 +16,9 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.common import OrderType, TradeType
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.event.events import MarketOrderFailureEvent, OrderFilledEvent
 from hummingbot.multi_coin_grid_controllers.multi_coin_grid_config import MultiCoinGridConfig
 from hummingbot.strategy.script_strategy_base import ScriptStrategyBase
 from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig, GridLevelStates
@@ -969,6 +971,242 @@ class TestSafetyExitFeeAwareBypass(IsolatedAsyncioWrapperTestCase, LoggerMixinFo
         self.assertEqual(
             executor._executor_close_sold_base_by_order[close.order_id],
             Decimal("0.25"),
+        )
+
+    def _prepare_failed_partial_close_for_async_fill(self):
+        executor = self._prepare_timeout(2700, working=False)
+        level = executor.grid_levels[0]
+        open_order = MagicMock(
+            client_order_id="buy-1",
+            amount=Decimal("1"),
+            executed_amount_base=Decimal("1"),
+            executed_amount_quote=Decimal("100"),
+            price=Decimal("100"),
+            cumulative_fee_paid_base=Decimal("0"),
+            cumulative_fee_paid_quote=Decimal("0"),
+            base_asset="ETH",
+            quote_asset="USDT",
+            is_filled=True,
+            is_done=True,
+            order_fills={},
+        )
+        open_order.cumulative_fee_paid.side_effect = (
+            lambda token=None, **_kwargs: Decimal("0")
+        )
+        level.active_open_order = TrackedOrder(order_id="buy-1")
+        level.active_open_order.order = open_order
+        executor.levels_by_state[GridLevelStates.OPEN_ORDER_FILLED] = [level]
+        close = TrackedOrder(order_id="graceful-close-1")
+        close.order = MagicMock(
+            client_order_id="graceful-close-1",
+            executed_amount_base=Decimal("0.25"),
+            executed_amount_quote=Decimal("25"),
+            is_filled=False,
+            is_done=True,
+            is_failure=True,
+        )
+        close.order.to_json.return_value = {
+            "client_order_id": "graceful-close-1",
+            "trade_type": "SELL",
+            "executed_amount_base": "0.25",
+            "executed_amount_quote": "25",
+            "cumulative_fee_paid_base": "0",
+            "cumulative_fee_paid_quote": "0",
+            "order_fills": {
+                "sell-0.25": {
+                    "fill_timestamp": 999_999_000,
+                    "fill_price": "100",
+                    "fill_base_amount": "0.25",
+                    "fill_quote_amount": "25",
+                    "trade_id": "sell-0.25",
+                }
+            },
+        }
+        executor._close_order = close
+        executor._close_order_id = close.order_id
+        executor._retired_close_orders = {}
+        executor._graceful_close_orders.add(close.order_id)
+        executor.update_grid_levels = MagicMock()
+        executor.update_tracked_orders_with_order_id = MagicMock()
+        executor.update_position_metrics = (
+            GridExecutor.update_position_metrics.__get__(executor)
+        )
+        executor.process_order_failed_event(
+            None,
+            None,
+            MarketOrderFailureEvent(
+                timestamp=executor._strategy.current_timestamp,
+                order_id=close.order_id,
+                order_type=OrderType.LIMIT,
+                error_message="order failed",
+            ),
+        )
+        executor.update_position_metrics()
+        self.assertEqual(executor.position_size_base, Decimal("0.75"))
+        return executor
+
+    @staticmethod
+    def _late_sell_event(executor, amount, trade_id):
+        return OrderFilledEvent(
+            timestamp=executor._strategy.current_timestamp,
+            order_id="graceful-close-1",
+            trading_pair=executor.config.trading_pair,
+            trade_type=TradeType.SELL,
+            order_type=OrderType.LIMIT,
+            price=Decimal("100"),
+            amount=Decimal(str(amount)),
+            trade_fee=AddedToCostTradeFee(),
+            exchange_trade_id=trade_id,
+        )
+
+    async def _assert_aggressive_inventory_after_await(
+        self, await_point, late_amount, duplicate, expected_amount
+    ):
+        markets = (
+            ("bitget", "BTC-USDT"),
+            ("kraken", "BTC-USD"),
+            ("kraken", "BTC-EUR"),
+            ("okx", "BTC-USDC"),
+        )
+        for connector_name, trading_pair in markets:
+            with self.subTest(
+                await_point=await_point,
+                connector=connector_name,
+                trading_pair=trading_pair,
+                late_amount=late_amount,
+                duplicate=duplicate,
+            ):
+                self.executor = _make_executor(_make_grid_config())
+                executor = self._prepare_failed_partial_close_for_async_fill()
+                connector = executor.connectors[
+                    executor.config.connector_name
+                ]
+                connector.get_available_balance.return_value = Decimal("1.25")
+                connector.get_balance.return_value = Decimal("1.25")
+                connector.quantize_order_amount.side_effect = (
+                    lambda _pair, amount: amount
+                )
+                connector.quantize_order_price.side_effect = (
+                    lambda _pair, price: price
+                )
+                executor.config.connector_name = connector_name
+                executor.config.trading_pair = trading_pair
+                executor.connectors = {connector_name: connector}
+                executor._strategy.connectors = executor.connectors
+                executor.close_order_side = TradeType.SELL
+                executor.mid_price = Decimal("100")
+                executor.current_close_quote = Decimal("100")
+                executor._grid_orders_terminal = MagicMock(return_value=True)
+                executor._close_order = None
+                executor._close_order_id = None
+                executor._closing_in_progress = True
+                executor.place_order = MagicMock(return_value="aggressive-1")
+                executor._refresh_connector_balances = AsyncMock()
+                executor._sleep = AsyncMock()
+                executor._coerce_to_decimal = lambda value: Decimal(str(value))
+                executor._safe_get_total_balance = (
+                    lambda _connector, _asset: Decimal("1.25")
+                )
+                executor.get_price = MagicMock(return_value=Decimal("100"))
+
+                async def inject_late_fill():
+                    if late_amount is not None:
+                        event = self._late_sell_event(
+                            executor, late_amount, "late-0.1"
+                        )
+                        executor.process_order_filled_event(None, None, event)
+                        if duplicate:
+                            executor.process_order_filled_event(
+                                None, None, event
+                            )
+
+                if await_point == "balance":
+                    async def determine(amount):
+                        await inject_late_fill()
+                        return amount
+
+                    executor._determine_close_order_amount = AsyncMock(
+                        side_effect=determine
+                    )
+                    executor._maybe_refresh_close_quote = AsyncMock(
+                        return_value=True
+                    )
+                else:
+                    executor._determine_close_order_amount = AsyncMock(
+                        return_value=Decimal("0.75")
+                    )
+
+                    async def refresh_quote():
+                        await inject_late_fill()
+                        return True
+
+                    executor._maybe_refresh_close_quote = AsyncMock(
+                        side_effect=refresh_quote
+                    )
+
+                await executor._place_aggressive_close_orders(
+                    Decimal("0.75")
+                )
+
+                if expected_amount is None:
+                    executor.place_order.assert_not_called()
+                else:
+                    executor.place_order.assert_called_once()
+                    self.assertEqual(
+                        executor.place_order.call_args.kwargs["amount"],
+                        Decimal(expected_amount),
+                    )
+
+    async def test_aggressive_close_with_zero_available_balance_places_no_sell(self):
+        executor = self._prepare_failed_partial_close_for_async_fill()
+        connector = executor.connectors[executor.config.connector_name]
+        connector.get_available_balance.return_value = Decimal("0")
+        connector.get_balance.return_value = Decimal("1.25")
+        connector.quantize_order_amount.side_effect = lambda _pair, amount: amount
+        connector.quantize_order_price.side_effect = lambda _pair, price: price
+        connector.supported_order_types.return_value = []
+        executor.mid_price = Decimal("100")
+        executor.current_close_quote = Decimal("100")
+        executor.get_price = MagicMock(return_value=Decimal("100"))
+        executor.close_order_side = TradeType.SELL
+        executor._grid_orders_terminal = MagicMock(return_value=True)
+        executor._close_order = None
+        executor._close_order_id = None
+        executor._closing_in_progress = True
+        executor._determine_close_order_amount = AsyncMock(return_value=None)
+        executor._maybe_refresh_close_quote = AsyncMock(return_value=True)
+        executor.place_order = MagicMock(return_value="aggressive-1")
+
+        await executor._place_aggressive_close_orders(Decimal("0.75"))
+
+        executor.place_order.assert_not_called()
+
+    async def test_aggressive_recomputes_inventory_after_balance_wait(self):
+        await self._assert_aggressive_inventory_after_await(
+            "balance", Decimal("0.10"), False, "0.65"
+        )
+        await self._assert_aggressive_inventory_after_await(
+            "balance", Decimal("0.10"), True, "0.65"
+        )
+        await self._assert_aggressive_inventory_after_await(
+            "balance", Decimal("0.75"), False, None
+        )
+        await self._assert_aggressive_inventory_after_await(
+            "balance", None, False, "0.75"
+        )
+
+    async def test_aggressive_recomputes_inventory_after_quote_refresh(self):
+        await self._assert_aggressive_inventory_after_await(
+            "quote", Decimal("0.10"), False, "0.65"
+        )
+        await self._assert_aggressive_inventory_after_await(
+            "quote", Decimal("0.10"), True, "0.65"
+        )
+        await self._assert_aggressive_inventory_after_await(
+            "quote", Decimal("0.75"), False, None
+        )
+        await self._assert_aggressive_inventory_after_await(
+            "quote", None, False, "0.75"
         )
 
     async def test_control_task_escalation_cancels_once_per_tick(self):
