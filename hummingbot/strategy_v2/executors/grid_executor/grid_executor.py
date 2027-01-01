@@ -2270,11 +2270,20 @@ class GridExecutor(ExecutorBase):
         # Terminal cancel/fill handling clears _close_order and _close_order_id.
         # Until then the graceful SELL remains owned and prevents replacement.
 
-    def _current_aggressive_close_inventory(
+    def _mark_close_as_terminal_dust(self, owned_amount: Decimal) -> None:
+        """Register a genuinely unsellable owned remainder as terminal dust."""
+        self._residual_dust_base = max(
+            getattr(self, "_residual_dust_base", Decimal("0")),
+            max(Decimal("0"), owned_amount),
+        )
+        self._status = RunnableStatus.TERMINATED
+        self._closing_in_progress = False
+
+    def _current_owned_close_inventory(
         self,
         upper_bound: Decimal,
     ) -> Decimal:
-        """Recompute owned inventory after an async yield and cap it safely."""
+        """Recompute owned inventory after an async yield without wallet caps."""
         bounded_upper = max(Decimal("0"), upper_bound)
         levels_by_state = getattr(self, "levels_by_state", {})
         has_accounted_position = bool(
@@ -2288,10 +2297,17 @@ class GridExecutor(ExecutorBase):
             current = max(Decimal("0"), self.position_size_base)
         else:
             current = bounded_upper
-        bounded = min(bounded_upper, current)
-        if bounded <= Decimal("0"):
+        return max(Decimal("0"), min(bounded_upper, current))
+
+    def _current_aggressive_close_inventory(
+        self,
+        upper_bound: Decimal,
+    ) -> Decimal:
+        """Recompute owned inventory after an async yield and cap to balance."""
+        owned = self._current_owned_close_inventory(upper_bound)
+        if owned <= Decimal("0"):
             return Decimal("0")
-        return max(Decimal("0"), self._cap_sell_to_available(bounded))
+        return max(Decimal("0"), self._cap_sell_to_available(owned))
 
     async def _place_aggressive_close_orders(self, inventory: Decimal) -> None:
         """
@@ -3380,10 +3396,53 @@ class GridExecutor(ExecutorBase):
                     close_price = Decimal("NaN")  # Will be handled in place_close_order_and_cancel_open_orders
 
             minimum_order_size = getattr(self.trading_rules, "min_order_size", Decimal("0"))
-            if self.position_size_base < minimum_order_size:
+            minimum_notional = max(
+                Decimal(str(getattr(
+                    self.trading_rules, "min_notional_size", Decimal("0")
+                ) or 0)),
+                Decimal(str(getattr(
+                    self.trading_rules, "min_order_value", Decimal("0")
+                ) or 0)),
+            )
+            try:
+                pre_wait_owned = self.connectors[
+                    self.config.connector_name
+                ].quantize_order_amount(
+                    self.config.trading_pair, self.position_size_base
+                )
+            except Exception as exc:
                 self.logger().warning(
-                    f"⚠️  Position size {self.position_size_base} is below minimum order size "
-                    f"({minimum_order_size}) - skipping automatic close."
+                    "[CLOSE_OWNED_QUANTIZATION_DEFERRED] pair=%s amount=%s detail=%s",
+                    self.config.trading_pair,
+                    self.position_size_base,
+                    exc,
+                )
+                return
+            pre_wait_price_valid = (
+                close_price is not None
+                and hasattr(close_price, "is_nan")
+                and not close_price.is_nan()
+                and close_price > Decimal("0")
+            )
+            if (
+                pre_wait_owned <= Decimal("0")
+                or pre_wait_owned < minimum_order_size
+                or (
+                    pre_wait_price_valid
+                    and pre_wait_owned * close_price < minimum_notional
+                )
+            ):
+                self._mark_close_as_terminal_dust(self.position_size_base)
+                self.logger().warning(
+                    "[CLOSE_OWNED_DUST] pair=%s owned=%s quantized=%s min_size=%s "
+                    "min_notional=%s price=%s residual_dust=%s; terminal",
+                    self.config.trading_pair,
+                    self.position_size_base,
+                    pre_wait_owned,
+                    minimum_order_size,
+                    minimum_notional,
+                    close_price,
+                    self._residual_dust_base,
                 )
                 return
 
@@ -3404,17 +3463,22 @@ class GridExecutor(ExecutorBase):
             except Exception as e:
                 self.logger().debug(f"Could not verify actual balance before close: {e}")
 
-            order_amount = await self._determine_close_order_amount(self.position_size_base)
+            owned_upper_bound = self.position_size_base
+            order_amount = await self._determine_close_order_amount(owned_upper_bound)
             if order_amount is None:
                 # Wait for next loop (or manual action) before attempting again
                 return
+
+            owned_amount = self._current_owned_close_inventory(owned_upper_bound)
             order_amount = self._current_aggressive_close_inventory(order_amount)
-            if order_amount <= Decimal("0"):
+            if owned_amount <= Decimal("0") or order_amount < Decimal("0"):
                 return
             try:
-                order_amount = self.connectors[
-                    self.config.connector_name
-                ].quantize_order_amount(
+                connector = self.connectors[self.config.connector_name]
+                owned_amount = connector.quantize_order_amount(
+                    self.config.trading_pair, owned_amount
+                )
+                order_amount = connector.quantize_order_amount(
                     self.config.trading_pair, order_amount
                 )
             except Exception as exc:
@@ -3425,35 +3489,35 @@ class GridExecutor(ExecutorBase):
                     exc,
                 )
                 return
-            minimum_notional = max(
-                Decimal(str(getattr(
-                    self.trading_rules, "min_notional_size", Decimal("0")
-                ) or 0)),
-                Decimal(str(getattr(
-                    self.trading_rules, "min_order_value", Decimal("0")
-                ) or 0)),
+            price_valid = (
+                close_price is not None
+                and hasattr(close_price, "is_nan")
+                and not close_price.is_nan()
+                and close_price > Decimal("0")
             )
-            if (
-                order_amount <= Decimal("0")
-                or order_amount < minimum_order_size
-                or (
-                    close_price is not None
-                    and hasattr(close_price, "is_nan")
-                    and not close_price.is_nan()
-                    and close_price > Decimal("0")
-                    and order_amount * close_price < minimum_notional
+            owned_sellable = (
+                owned_amount > Decimal("0")
+                and owned_amount >= minimum_order_size
+                and (
+                    not price_valid
+                    or owned_amount * close_price >= minimum_notional
                 )
-            ):
-                self._residual_dust_base = max(
-                    getattr(self, "_residual_dust_base", Decimal("0")),
-                    max(Decimal("0"), self.position_size_base),
+            )
+            executable_sellable = (
+                order_amount > Decimal("0")
+                and order_amount >= minimum_order_size
+                and (
+                    not price_valid
+                    or order_amount * close_price >= minimum_notional
                 )
-                self._status = RunnableStatus.TERMINATED
-                self._closing_in_progress = False
+            )
+            if not owned_sellable:
+                self._mark_close_as_terminal_dust(self.position_size_base)
                 self.logger().warning(
-                    "[CLOSE_AMOUNT_BELOW_MINIMUM] pair=%s amount=%s min_size=%s "
-                    "min_notional=%s price=%s residual_dust=%s; terminal",
+                    "[CLOSE_AMOUNT_BELOW_MINIMUM] pair=%s owned=%s executable=%s "
+                    "min_size=%s min_notional=%s price=%s residual_dust=%s; terminal",
                     self.config.trading_pair,
+                    owned_amount,
                     order_amount,
                     minimum_order_size,
                     minimum_notional,
@@ -3461,6 +3525,18 @@ class GridExecutor(ExecutorBase):
                     self._residual_dust_base,
                 )
                 return
+            if not executable_sellable:
+                self.logger().debug(
+                    "[CLOSE_AMOUNT_TEMPORARILY_BELOW_MINIMUM] pair=%s owned=%s "
+                    "executable=%s min_size=%s min_notional=%s; retaining shutdown",
+                    self.config.trading_pair,
+                    owned_amount,
+                    order_amount,
+                    minimum_order_size,
+                    minimum_notional,
+                )
+                return
+            order_amount = min(order_amount, owned_amount)
 
             # CRITICAL FIX: After 5 failed close attempts, force MARKET order
             # This prevents infinite LIMIT order retries when price moves away or network issues
