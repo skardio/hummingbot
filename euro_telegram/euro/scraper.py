@@ -67,15 +67,19 @@ class EuroScraper:
         return sorted(unique.values(), key=lambda draw: draw.draw_date)
 
     def scrape_year(self, year: int) -> list[Draw]:
-        url = BASE_URL.format(year=year)
-        html = self._fetch(url)
-        draws = self._parse_results_page(html, year=year, source_url=url)
-        scraped_dates = {draw.draw_date for draw in draws}
         completed_through = min(date(year, 12, 31), date.today() - timedelta(days=1))
         expected = {
             draw_date
             for draw_date in expected_draw_dates(date(year, 1, 1), completed_through)
         }
+        if not expected:
+            LOGGER.info("No completed Euro draws to scrape for %s yet", year)
+            return []
+
+        url = BASE_URL.format(year=year)
+        html = self._fetch(url)
+        draws = self._parse_results_page(html, year=year, source_url=url)
+        scraped_dates = {draw.draw_date for draw in draws}
         missing = sorted(expected - scraped_dates)
         if missing:
             raise ScrapeError(

@@ -4,6 +4,7 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from euro.database import DrawDatabase
@@ -17,6 +18,18 @@ class DrawDate(date):
     @classmethod
     def today(cls) -> date:
         return cls(2026, 12, 30)
+
+
+class NewYearDate(date):
+    @classmethod
+    def today(cls) -> date:
+        return cls(2027, 1, 1)
+
+
+class AfterFirstDrawDate(date):
+    @classmethod
+    def today(cls) -> date:
+        return cls(2027, 1, 2)
 
 
 def _create_old_database(path: Path) -> None:
@@ -110,6 +123,31 @@ def test_scraper_refuses_partial_year_collection(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(scraper, "scrape_year", scrape_year)
     with pytest.raises(ScrapeError, match="incomplete"):
         scraper.scrape_years([2025, 2026])
+
+
+def test_current_year_without_completed_draw_skips_unavailable_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scraper = EuroScraper()
+    fetch = Mock(side_effect=AssertionError("empty year page must not be fetched"))
+    monkeypatch.setattr("euro.scraper.date", NewYearDate)
+    monkeypatch.setattr(scraper, "_fetch", fetch)
+
+    assert scraper.scrape_year(2027) == []
+    fetch.assert_not_called()
+
+
+def test_current_year_with_completed_draw_still_requires_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scraper = EuroScraper()
+    fetch = Mock(side_effect=ScrapeError("404"))
+    monkeypatch.setattr("euro.scraper.date", AfterFirstDrawDate)
+    monkeypatch.setattr(scraper, "_fetch", fetch)
+
+    with pytest.raises(ScrapeError, match="404"):
+        scraper.scrape_year(2027)
+    fetch.assert_called_once()
 
 
 def test_quality_report_detects_empty_stale_and_partial_history(tmp_path: Path) -> None:
